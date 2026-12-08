@@ -8,7 +8,7 @@
 - [Customizing links](#customizing-links)
   - [Example](#example-2)
 
-The metadata that STAC Browser renders is rendered primarily through the library [`stac-fields`](https://www.npmjs.com/package/@radiantearth/stac-fields).
+The metadata that STAC Browser renders is rendered primarily through the library [`stac-fields`](https://github.com/stac-utils/stac-fields).
 It contains a lot of rules for rendering [many existing STAC extensions](https://github.com/stac-utils/stac-fields/blob/main/fields.json) in a human-friendly way.
 
 ## Adding custom fields
@@ -43,7 +43,7 @@ Please check the field specification for available options.
 
 ### Translation
 
-STAC Browser supports [multiple languages](https://github.com/radiantearth/stac-browser/blob/main/README.md#languages).
+STAC Browser supports [multiple languages](./localization.md).
 If you use more than one language, you likely want to also translate the phrases that you've added above (in the example `Data Access`, `Public` and `Private`, assuming that `Radiant Earth` is a name and doesn't need to be translated).
 All new phrases should be added to the [active languages](./options.md#supportedlocales).
 To add the phrases mentioned above you need to go through the folders in `src/locales` and in the folders of the active languages update the file `custom.json` as described in the section that describes [adding custom phrases](./localization.md#custom-phrases).

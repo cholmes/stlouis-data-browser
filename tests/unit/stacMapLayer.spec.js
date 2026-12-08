@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // The tile-path race tests need a PMTiles whose getHeader()/getMetadata() can
 // be gated on a promise, so the module is mocked with a minimal double.
@@ -30,6 +30,8 @@ vi.mock('pmtiles', () => {
 })
 
 import StacMapLayer, { isGlobalBbox } from '../../src/components/maps/StacMapLayer.js'
+import { tilejsonUrl, resetLookupCache, isTileServerUnusable } from '../../src/utils/tileServer.js'
+import { VECTOR_NOTICE_TILE_SERVER } from '../../src/utils/parquetShared.js'
 
 // Minimal fake of a MapLibre GL map that faithfully reproduces the behavior
 // that surfaced the bug: addSource/addLayer throw when the id already exists,
@@ -38,9 +40,26 @@ import StacMapLayer, { isGlobalBbox } from '../../src/components/maps/StacMapLay
 function createFakeMap() {
   const sources = new Map()
   const layers = new Map()
+  // StacMapLayer registers map listeners (zoomend for Zarr, error for the
+  // tile server). A fake without them hides a throw in the code that
+  // registers one, and the layer it was about to add never lands.
+  const listeners = new Map()
   return {
     sources,
     layers,
+    listeners,
+    on(type, fn) {
+      const fns = listeners.get(type)
+      if (fns) {fns.push(fn)}
+      else {listeners.set(type, [fn])}
+    },
+    off(type, fn) {
+      const fns = listeners.get(type)
+      if (fns) {listeners.set(type, fns.filter(f => f !== fn))}
+    },
+    fire(type, event) {
+      for (const fn of listeners.get(type) || []) {fn(event)}
+    },
     addSource(id, spec) {
       if (sources.has(id)) {
         throw new Error(`Source "${id}" already exists.`)
@@ -74,10 +93,24 @@ function createFakeMap() {
     getStyle() {
       return { layers: [...layers.values()] }
     },
-    getLayoutProperty() {
-      return undefined
+    // Insertion order stands in for draw order. This fake does not model
+    // beforeId, so it says nothing about ordering — layerOrder.spec.js owns
+    // that — but StacMapLayer reads the order on every insert, so it has to
+    // answer.
+    getLayersOrder() {
+      return [...layers.keys()]
     },
-    setLayoutProperty() {},
+    moveLayer() {},
+    getLayoutProperty(id, name) {
+      return layers.get(id)?.layout?.[name]
+    },
+    setLayoutProperty(id, name, value) {
+      const layer = layers.get(id)
+      if (!layer) {
+        throw new Error(`The layer "${id}" does not exist in the map's style.`)
+      }
+      layer.layout = { ...layer.layout, [name]: value }
+    },
   }
 }
 
@@ -100,11 +133,27 @@ function cogAsset(key, opts = {}) {
     type: 'image/tiff; application=geotiff; profile=cloud-optimized',
     title: opts.title,
     roles: opts.roles || ['data'],
-    bands: [],
+    bands: opts.bands || [],
     getKey: () => key,
     getAbsoluteUrl: () => `https://example.com/${key}.tif`,
     href: `https://example.com/${key}.tif`,
   }
+}
+
+// A label mask that names and colours its own classes, as the classification
+// extension lets an asset do. This is what the FTW benchmark chips publish.
+function classifiedCogAsset(key, opts = {}) {
+  return cogAsset(key, {
+    ...opts,
+    bands: [{
+      data_type: 'uint8',
+      'classification:classes': [
+        { value: 0, name: 'background', color_hint: '000000' },
+        { value: 1, name: 'field', color_hint: '009E73' },
+        { value: 2, name: 'boundary', color_hint: 'D55E00' },
+      ],
+    }],
+  })
 }
 
 function fakeStac(assets, renders) {
@@ -138,8 +187,79 @@ function fakeDeckDeps() {
   class FakeDecoderPool {
     constructor(opts) { this.opts = opts }
   }
-  return async () => ({ MapboxOverlay: FakeOverlay, COGLayer: FakeCOGLayer, DecoderPool: FakeDecoderPool })
+  // _makeCogLayerProps opens the COG through utils/cogSource, which uses only
+  // `fromUrl` and `fromTiff` off this class. The double carries the URL so a
+  // test can still tell which asset a layer came from.
+  class FakeGeoTIFF {
+    constructor(url) {
+      this.url = url
+      this.tiff = { url }
+      this.dataSource = { fetch: () => Promise.resolve(new ArrayBuffer(0)) }
+    }
+    static async fromUrl(url) { return new FakeGeoTIFF(url) }
+    static async fromTiff(tiff) { return new FakeGeoTIFF(tiff.url) }
+  }
+  return async () => ({
+    MapboxOverlay: FakeOverlay,
+    COGLayer: FakeCOGLayer,
+    DecoderPool: FakeDecoderPool,
+    GeoTIFF: FakeGeoTIFF,
+  })
 }
+
+// The same backend double, but every COG header open stays in flight until the
+// test settles it. Opening a COG is a network read, so the map can change
+// under a sync that is waiting on one.
+function gatedDeckDeps() {
+  const pending = new Map()
+  const opens = []
+  const keyOf = url => url.split('/').pop().replace('.tif', '')
+  class FakeCOGLayer {
+    constructor(props) { this.props = props }
+  }
+  class FakeOverlay {
+    constructor(props) { this.props = props; this.setPropsCount = 0 }
+    setProps(props) { this.props = { ...this.props, ...props }; this.setPropsCount++ }
+  }
+  class FakeDecoderPool {
+    constructor(opts) { this.opts = opts }
+  }
+  class FakeGeoTIFF {
+    constructor(url) {
+      this.url = url
+      this.tiff = { url }
+      this.dataSource = { fetch: () => Promise.resolve(new ArrayBuffer(0)) }
+    }
+    static fromUrl(url) {
+      const key = keyOf(url)
+      opens.push(key)
+      return new Promise((resolve, reject) => {
+        pending.set(key, { resolve: () => resolve(new FakeGeoTIFF(url)), reject })
+      })
+    }
+    static async fromTiff(tiff) { return new FakeGeoTIFF(tiff.url) }
+  }
+  const load = async () => ({
+    MapboxOverlay: FakeOverlay,
+    COGLayer: FakeCOGLayer,
+    DecoderPool: FakeDecoderPool,
+    GeoTIFF: FakeGeoTIFF,
+  })
+  load.opens = opens
+  load.settle = (key, err) => {
+    const entry = pending.get(key)
+    pending.delete(key)
+    if (err) { entry.reject(err) } else { entry.resolve() }
+    return tick()
+  }
+  load.settleAll = async () => {
+    for (const key of [...pending.keys()]) { await load.settle(key) }
+  }
+  return load
+}
+
+// Drain the microtask queue, so an async run reaches its next await.
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 function createDeckCapableMap() {
   const map = createFakeMap()
@@ -182,11 +302,21 @@ describe('StacMapLayer', () => {
       expect(visibleCogIds(layer)).toEqual(['b'])
     })
 
-    it('caps the list at 8 COGs', async () => {
-      const assets = Array.from({ length: 10 }, (_, i) => cogAsset(`c${i}`))
+    it('caps the list at 16 COGs and counts what it dropped', async () => {
+      const assets = Array.from({ length: 20 }, (_, i) => cogAsset(`c${i}`))
       layer.setStac(fakeStac(assets))
       await layer.setAssets([assets[0]])
-      expect(cogIds(layer)).toHaveLength(8)
+      expect(cogIds(layer)).toHaveLength(16)
+      // Silently short lists read as a broken catalog, so the remainder is
+      // counted for the picker to say out loud.
+      expect(layer.getCogOverflowCount()).toBe(4)
+    })
+
+    it('reports no overflow when every COG fits', async () => {
+      const assets = ['a', 'b'].map(k => cogAsset(k))
+      layer.setStac(fakeStac(assets))
+      await layer.setAssets([assets[0]])
+      expect(layer.getCogOverflowCount()).toBe(0)
     })
 
     it('setCogVisible toggles by id and allows multiple visible at once', async () => {
@@ -210,19 +340,147 @@ describe('StacMapLayer', () => {
     })
 
     it('swaps a not-listed COG into the capped list, evicting the last entry', async () => {
-      const assets = Array.from({ length: 9 }, (_, i) => cogAsset(`c${i}`))
+      const assets = Array.from({ length: 17 }, (_, i) => cogAsset(`c${i}`))
       layer.setStac(fakeStac(assets))
       await layer.setAssets([assets[0]])
-      expect(cogIds(layer)).toEqual([
-        'c0', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7',
-      ])
+      expect(cogIds(layer)).toEqual(
+        Array.from({ length: 16 }, (_, i) => `c${i}`)
+      )
 
-      await layer.setAssets([assets[8]])
+      await layer.setAssets([assets[16]])
       const ids = cogIds(layer)
-      expect(ids).toHaveLength(8)
-      expect(ids).toContain('c8')
-      expect(ids).not.toContain('c7')
-      expect(visibleCogIds(layer)).toEqual(['c8'])
+      expect(ids).toHaveLength(16)
+      expect(ids).toContain('c16')
+      expect(ids).not.toContain('c15')
+      expect(visibleCogIds(layer)).toEqual(['c16'])
+    })
+
+    // `portolan:render_order` names the renders an item opens with, in the
+    // order they stack. See docs/layers.md.
+    describe('portolan:render_order', () => {
+      const RENDERS = {
+        rgb: { title: 'True colour', assets: ['scene'], bidx: [1, 2, 3] },
+        labels: { title: 'Labels', assets: ['mask'], colormap_name: 'viridis' },
+      }
+      const withOrder = (assets, order, renders = RENDERS) => ({
+        ...fakeStac(assets, renders),
+        properties: { 'portolan:render_order': order },
+      })
+      // setAssets() short-circuits on an empty list, and any COG handed to it
+      // counts as an explicit "show on map". This is the shape of a run where
+      // nothing was selected: the layer decides for itself what to open with.
+      const selectNothing = l => l._addCogAssets([], l._overlayEpoch)
+
+      it('turns on every asset the ordered renders name', async () => {
+        const assets = [cogAsset('mask'), cogAsset('scene', { roles: ['visual'] })]
+        layer.setStac(withOrder(assets, ['rgb', 'labels']))
+        await selectNothing(layer)
+        expect(visibleCogIds(layer)).toEqual(['scene', 'mask'])
+      })
+
+      it('stacks them in the declared order, bottom first', async () => {
+        const assets = [cogAsset('mask'), cogAsset('scene', { roles: ['visual'] })]
+        layer.setStac(withOrder(assets, ['rgb', 'labels']))
+        await selectNothing(layer)
+        // Item order would draw the mask under the scene and hide it; the
+        // declared order leads the list, so the mask sits on top.
+        expect(cogIds(layer)).toEqual(['scene', 'mask'])
+      })
+
+      it('draws undeclared masks above undeclared pictures, in item order', async () => {
+        // The shape of a published FTW chip: masks listed first, then a visual
+        // with no band metadata, then 4-band imagery. Item order alone would
+        // draw the scene over every mask.
+        const band = (data_type) => ({ data_type, statistics: { minimum: 0, maximum: 1 } })
+        const assets = [
+          cogAsset('instance_mask', { bands: [band('uint32')] }),
+          cogAsset('class_mask', { bands: [band('uint8')] }),
+          cogAsset('planting_visual', { roles: ['visual'] }),
+          cogAsset('planting_image', { bands: [band('uint16'), band('uint16'), band('uint16'), band('uint16')] }),
+          cogAsset('harvest_visual', { roles: ['visual'] }),
+        ]
+        layer.setStac(fakeStac(assets, {}))
+        await selectNothing(layer)
+        expect(cogIds(layer)).toEqual([
+          'planting_visual', 'planting_image', 'harvest_visual', 'instance_mask', 'class_mask',
+        ])
+        expect(visibleCogIds(layer)).toEqual(['planting_visual'])
+      })
+
+      it('keeps undeclared assets after the declared stack, masks last', async () => {
+        const assets = [
+          cogAsset('mask', { bands: [{ data_type: 'uint8' }] }),
+          cogAsset('scene', { roles: ['visual'] }),
+          cogAsset('other_mask', { bands: [{ data_type: 'uint8' }] }),
+          cogAsset('other_scene'),
+        ]
+        layer.setStac(withOrder(assets, ['labels']))
+        await selectNothing(layer)
+        expect(cogIds(layer)).toEqual(['mask', 'scene', 'other_scene', 'other_mask'])
+      })
+
+      it('reads the field from the root as well as from properties', async () => {
+        const assets = [cogAsset('mask'), cogAsset('scene')]
+        layer.setStac({ ...fakeStac(assets, RENDERS), 'portolan:render_order': ['labels'] })
+        await selectNothing(layer)
+        expect(visibleCogIds(layer)).toEqual(['mask'])
+      })
+
+      it('applies the render the order named, not the first one listing the asset', async () => {
+        const renders = {
+          wrong: { title: 'Wrong', assets: ['mask'], colormap_name: 'magma' },
+          right: { title: 'Right', assets: ['mask'], colormap_name: 'ylgn' },
+        }
+        const assets = [cogAsset('mask')]
+        layer.setStac(withOrder(assets, ['right'], renders))
+        await selectNothing(layer)
+        expect(layer._cogList[0].render.colormap_name).toBe('ylgn')
+        expect(layer._cogList[0].title).toBe('Right')
+      })
+
+      it('falls back to the display asset when no key resolves', async () => {
+        const assets = [cogAsset('a'), cogAsset('scene', { roles: ['visual'] })]
+        layer.setStac(withOrder(assets, ['nope']))
+        await selectNothing(layer)
+        expect(visibleCogIds(layer)).toEqual(['scene'])
+      })
+
+      it('is ignored when it is not a list', async () => {
+        const assets = [cogAsset('a'), cogAsset('scene', { roles: ['visual'] })]
+        layer.setStac(withOrder(assets, 'labels'))
+        await selectNothing(layer)
+        expect(visibleCogIds(layer)).toEqual(['scene'])
+      })
+
+      it('yields to an explicit show-on-map selection', async () => {
+        const assets = [cogAsset('mask'), cogAsset('scene')]
+        layer.setStac(withOrder(assets, ['labels']))
+        await layer.setAssets([assets[1]])
+        expect(visibleCogIds(layer)).toEqual(['scene'])
+      })
+
+      it('keeps the stacked layers listed when the cap would drop them', async () => {
+        const assets = Array.from({ length: 20 }, (_, i) => cogAsset(`c${i}`))
+        const renders = {
+          last: { assets: ['c19'] },
+          nextLast: { assets: ['c18'] },
+        }
+        layer.setStac(withOrder(assets, ['last', 'nextLast'], renders))
+        await selectNothing(layer)
+        expect(cogIds(layer).slice(0, 2)).toEqual(['c19', 'c18'])
+        expect(visibleCogIds(layer)).toEqual(['c19', 'c18'])
+        expect(cogIds(layer)).toHaveLength(16)
+        expect(layer.getCogOverflowCount()).toBe(4)
+      })
+
+      it('never drops an active asset past the cap, and counts only the unlisted ones', async () => {
+        const assets = Array.from({ length: 20 }, (_, i) => cogAsset(`c${i}`))
+        layer.setStac(withOrder(assets, [], {}))
+        await layer._addCogAssets(assets.slice(0, 17), layer._overlayEpoch)
+        expect(visibleCogIds(layer)).toHaveLength(17)
+        expect(cogIds(layer)).toHaveLength(17)
+        expect(layer.getCogOverflowCount()).toBe(3)
+      })
     })
   })
 
@@ -261,6 +519,89 @@ describe('StacMapLayer', () => {
       expect(layer._overlayLayerIds.length).toBe(before)
       for (const id of layer._overlayLayerIds) {
         expect(map.layers.has(id)).toBe(true)
+      }
+    })
+  })
+
+  describe('tile asset visibility', () => {
+    const pmtilesAsset = (year) => ({
+      href: `https://example.com/fields-${year}.pmtiles`,
+      type: 'application/vnd.pmtiles',
+      title: `Fields ${year}`,
+    })
+    const visibility = () => Object.fromEntries(
+      layer.getAssetOverlays().map(o => [o.title, o.visible])
+    )
+    const styleFor = (year) => ({
+      version: 8,
+      sources: { data: { type: 'vector', url: `pmtiles://https://example.com/fields-${year}.pmtiles` } },
+      layers: [{ id: 'fields-fill', type: 'fill', source: 'data', 'source-layer': 'fields' }],
+    })
+
+    beforeEach(() => {
+      pmtilesTestHooks.header = null
+      pmtilesTestHooks.metadata = async () => ({ vector_layers: [{ id: 'fields' }] })
+    })
+
+    it('shows only the first of several tile assets by default', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      expect(visibility()).toEqual({ 'Fields 2024': true, 'Fields 2025': false })
+    })
+
+    it('shows a single tile asset', async () => {
+      await layer.setAssets([pmtilesAsset(2024)])
+      expect(visibility()).toEqual({ 'Fields 2024': true })
+    })
+
+    it('shows the asset the active style binds to instead of the first', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      layer.applyGlStyle(styleFor(2025))
+      expect(visibility()).toEqual({ 'Fields 2024': false, 'Fields 2025': true })
+    })
+
+    it('keeps a user choice through a basemap switch', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      layer.setOverlayVisible('stac-tile-0', false)
+      layer.setOverlayVisible('stac-tile-1', true)
+
+      await layer.readdAfterStyleChange()
+
+      expect(visibility()).toEqual({ 'Fields 2024': false, 'Fields 2025': true })
+    })
+
+    it('keeps both assets on through basemap and data style switches', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      layer.setOverlayVisible('stac-tile-1', true)
+
+      await layer.readdAfterStyleChange()
+      layer.applyGlStyle(styleFor(2025))
+      layer.applyGlStyle(styleFor(2024))
+      await layer.readdAfterStyleChange()
+
+      expect(visibility()).toEqual({ 'Fields 2024': true, 'Fields 2025': true })
+    })
+
+    it('stops following the style once the user toggles any asset', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      layer.applyGlStyle(styleFor(2025))
+      // Turn 2024 on. 2025 is on only by default, but it must stay on too.
+      layer.setOverlayVisible('stac-tile-0', true)
+
+      layer.applyGlStyle(styleFor(2024))
+      await layer.readdAfterStyleChange()
+
+      expect(visibility()).toEqual({ 'Fields 2024': true, 'Fields 2025': true })
+    })
+
+    it('keeps a hidden asset hidden when a style binds to it', async () => {
+      await layer.setAssets([pmtilesAsset(2024), pmtilesAsset(2025)])
+      layer.setOverlayVisible('stac-tile-0', false)
+
+      layer.applyGlStyle(styleFor(2024))
+
+      expect(visibility()['Fields 2024']).toBe(false)
+      for (const id of layer._overlayLayerIdsBySource.get('stac-tile-0')) {
+        expect(map.getLayoutProperty(id, 'visibility')).toBe('none')
       }
     })
   })
@@ -360,15 +701,32 @@ describe('StacMapLayer', () => {
       expect(dmap.controls).toHaveLength(1)
     })
 
-    it('reuses the cached COGLayer instance when toggling another COG on', async () => {
+    it('reuses the cached COGLayer props when toggling another COG on', async () => {
       const assets = ['a', 'b'].map(k => cogAsset(k))
       dlayer.setStac(fakeStac(assets))
       await dlayer.setAssets([assets[0]])
       const firstA = dlayer._cogLayerCache.get('a')
+      const firstInstance = dlayer._deckOverlay.props.layers[0]
       await dlayer.setCogVisible('b', true)
-      // 'a' must be the same instance — re-creating it would abort its tiles.
+      // Same props object: deck sees nothing changed on 'a' and keeps its tiles.
       expect(dlayer._cogLayerCache.get('a')).toBe(firstA)
+      expect(dlayer._deckOverlay.props.layers[0].props).toBe(firstInstance.props)
       expect(overlayLayerIds(dlayer).sort()).toEqual(['stac-cog-a', 'stac-cog-b'])
+    })
+
+    it('hands deck a new instance after a hide-then-show, never a finalized one', async () => {
+      // deck finalizes a layer it stops receiving and asserts if that instance
+      // comes back. Reproduced by toggling one of two layers off and on.
+      const assets = ['a', 'b'].map(k => cogAsset(k))
+      dlayer.setStac(fakeStac(assets))
+      await dlayer.setAssets(assets)
+      const before = dlayer._deckOverlay.props.layers.find(l => l.props.id === 'stac-cog-b')
+      await dlayer.setCogVisible('b', false)
+      expect(overlayLayerIds(dlayer)).toEqual(['stac-cog-a'])
+      await dlayer.setCogVisible('b', true)
+      const after = dlayer._deckOverlay.props.layers.find(l => l.props.id === 'stac-cog-b')
+      expect(after).not.toBe(before)
+      expect(after.props).toBe(before.props)
     })
 
     it('prunes cached layers that drop off the list', async () => {
@@ -393,6 +751,93 @@ describe('StacMapLayer', () => {
       expect(dlayer._deckOverlay).toBeNull()
     })
 
+    it('drops a COG the user turned off while its header was loading', async () => {
+      // Opening a COG is a network read. The picker shows the layer as off,
+      // so a run that paints it anyway leaves a raster the user cannot remove.
+      const deps = gatedDeckDeps()
+      dlayer._loadDeckDeps = deps
+      const assets = [cogAsset('a')]
+      dlayer.setStac(fakeStac(assets))
+      const pending = dlayer.setAssets([assets[0]])
+      await tick()
+      expect(deps.opens).toEqual(['a'])
+
+      await dlayer.setCogVisible('a', false)
+      await deps.settle('a')
+      await pending
+
+      expect(dmap.controls).toHaveLength(0)
+      expect(overlayLayerIds(dlayer)).toEqual([])
+    })
+
+    it('opens a COG once when a second sync starts during its header read', async () => {
+      // Two opens give deck a second `geotiff` prop object, which makes it
+      // throw away the layer's decoded tiles.
+      const deps = gatedDeckDeps()
+      dlayer._loadDeckDeps = deps
+      const assets = ['a', 'b'].map(k => cogAsset(k))
+      dlayer.setStac(fakeStac(assets))
+      const pending = dlayer.setAssets([assets[0]])
+      await tick()
+      expect(deps.opens).toEqual(['a'])
+
+      const toggled = dlayer.setCogVisible('b', true)
+      await tick()
+      await deps.settleAll()
+      await Promise.all([pending, toggled])
+
+      expect(deps.opens).toEqual(['a', 'b'])
+      expect(overlayLayerIds(dlayer).sort()).toEqual(['stac-cog-a', 'stac-cog-b'])
+    })
+
+    it('retries an identical asset set after a COG header fails to open', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const deps = gatedDeckDeps()
+      dlayer._loadDeckDeps = deps
+      const assets = [cogAsset('a')]
+      dlayer.setStac(fakeStac(assets))
+      const pending = dlayer.setAssets([assets[0]])
+      await tick()
+      await deps.settle('a', new Error('503'))
+      await pending
+      // A failed run must not record its signature, or the retry no-ops.
+      expect(dlayer._assetsSig).toBeNull()
+
+      const retry = dlayer.setAssets([assets[0]])
+      await tick()
+      expect(deps.opens).toEqual(['a', 'a'])
+      await deps.settle('a')
+      await retry
+
+      expect(overlayLayerIds(dlayer)).toEqual(['stac-cog-a'])
+      warn.mockRestore()
+    })
+
+    it('clears the overlay when every COG of a new item fails to open', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const deps = gatedDeckDeps()
+      dlayer._loadDeckDeps = deps
+      const first = [cogAsset('a')]
+      dlayer.setStac(fakeStac(first))
+      const painted = dlayer.setAssets([first[0]])
+      await tick()
+      await deps.settle('a')
+      await painted
+      expect(overlayLayerIds(dlayer)).toEqual(['stac-cog-a'])
+
+      // A different item, whose only COG fails. The previous item's raster is
+      // gone from the picker, so it must go from the map too.
+      const second = [cogAsset('c')]
+      dlayer.setStac(fakeStac(second))
+      const failed = dlayer.setAssets([second[0]])
+      await tick()
+      await deps.settle('c', new Error('503'))
+      await failed
+
+      expect(overlayLayerIds(dlayer)).toEqual([])
+      warn.mockRestore()
+    })
+
     it('rebuilds COG layers after a style change re-adds the same assets', async () => {
       const assets = [cogAsset('a')]
       dlayer.setStac(fakeStac(assets))
@@ -412,14 +857,294 @@ describe('StacMapLayer', () => {
     })
 
     it('synthesizes a render from the first declared render for an untargeted asset', async () => {
-      const assets = [cogAsset('disp')]
+      // A single-band derivative of an asset a render targets: the colormap is
+      // the right tool for it, stretched to its own statistics.
+      const asset = {
+        ...cogAsset('disp'),
+        'raster:bands': [{ data_type: 'uint8', statistics: { minimum: 0, maximum: 200 } }],
+      }
       const renders = {
         alpha: { colormap_name: 'viridis', assets: ['other'] },
         beta: { colormap_name: 'magma', assets: ['other'] },
       }
+      dlayer.setStac(fakeStac([asset], renders))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].render.colormap_name).toBe('viridis')
+      expect(dlayer._cogList[0].render.rescale).toEqual([[0, 200]])
+    })
+
+    // The two features that landed together here pull in opposite directions:
+    // one takes an asset's colours from its class hints, the other keeps a
+    // multi-band scene off the colormap path entirely. Each has to survive the
+    // other.
+    it('keeps class hints for a mask the render order names', async () => {
+      const assets = [classifiedCogAsset('mask')]
+      const renders = {
+        labels: { title: 'Declared labels', assets: ['mask'], colormap: { 1: [255, 0, 0, 255] } },
+      }
+      dlayer.setStac({
+        ...fakeStac(assets, renders),
+        properties: { 'portolan:render_order': ['labels'] },
+      })
+      await dlayer._addCogAssets([], dlayer._overlayEpoch)
+      const descriptor = dlayer._cogList[0]
+      // The order picks the render; the hints still overrule its colours.
+      expect(descriptor.render.colormap).toEqual({ 1: [0, 158, 115, 255], 2: [213, 94, 0, 255] })
+      expect(descriptor.title).toBe('Declared labels')
+      expect(descriptor.legend.map(r => r.label)).toEqual(['field', 'boundary'])
+    })
+
+    it('does not divert a classified mask onto the true-colour path', async () => {
+      // A one-band mask cannot trip synthesizeRgbRender, whatever else changes.
+      const assets = [classifiedCogAsset('mask')]
+      dlayer.setStac(fakeStac(assets))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render.bidx).toEqual([1])
+      expect(dlayer._cogList[0].render.colormap['1']).toEqual([0, 158, 115, 255])
+    })
+
+    it('keeps a three-band scene off the class-hint and colormap paths', async () => {
+      // No classes to draw hints from, and three bands means no colormap: it
+      // has to reach the true-colour composite.
+      const band = (min, max) => ({ data_type: 'uint16', statistics: { minimum: min, maximum: max } })
+      const asset = {
+        ...cogAsset('scene', { roles: ['visual'] }),
+        'raster:bands': [band(10, 20), band(11, 21), band(12, 22)],
+      }
+      const renders = { labels: { assets: ['mask'], colormap: { 1: [255, 0, 0, 255] } } }
+      dlayer.setStac(fakeStac([asset], renders))
+      await dlayer.setAssets([asset])
+      const descriptor = dlayer._cogList[0]
+      expect(descriptor.render.bidx).toEqual([1, 2, 3])
+      expect(descriptor.render.colormap).toBeUndefined()
+      // A true-colour composite has no classes to list.
+      expect(descriptor.legend).toEqual([])
+    })
+
+    it('synthesizes a true-colour render from three bands of statistics', async () => {
+      // No render covers this asset. Drawn raw, a 16-bit chip is nearly black;
+      // its own statistics already say how to stretch it.
+      const stats = (min, max) => ({ data_type: 'uint16', nodata: 0, statistics: { minimum: min, maximum: max } })
+      const asset = {
+        ...cogAsset('scene'),
+        'raster:bands': [stats(1076, 3633), stats(1077, 3400), stats(1050, 3295), stats(1, 9)],
+      }
+      dlayer.setStac(fakeStac([asset], { alpha: { colormap_name: 'viridis', assets: ['other'] } }))
+      await dlayer.setAssets([asset])
+      const render = dlayer._cogList[0].render
+      expect(render.bidx).toEqual([1, 2, 3])
+      expect(render.rescale).toEqual([[1076, 3633], [1077, 3400], [1050, 3295]])
+      expect(render.nodata).toEqual([0])
+    })
+
+    it('does not synthesize a true-colour render without usable statistics', async () => {
+      const asset = {
+        ...cogAsset('scene'),
+        'raster:bands': [{ data_type: 'uint8' }, { data_type: 'uint8' }, { data_type: 'uint8' }],
+      }
+      dlayer.setStac(fakeStac([asset], { alpha: { colormap_name: 'viridis', assets: ['other'] } }))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].render).toBeNull()
+    })
+
+    it('lets a render that names the asset beat the synthesized true-colour one', async () => {
+      const asset = {
+        ...cogAsset('scene'),
+        'raster:bands': [1, 2, 3].map(() => ({ statistics: { minimum: 0, maximum: 10 } })),
+      }
+      const renders = { rgb: { title: 'Publisher stretch', assets: ['scene'], bidx: [1, 2, 3] } }
+      dlayer.setStac(fakeStac([asset], renders))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].title).toBe('Publisher stretch')
+      expect(dlayer._cogList[0].render.rescale).toBeUndefined()
+    })
+
+    it('does not inherit a render for an asset with no band metadata', async () => {
+      // Nothing says how many bands it holds, and there are no statistics to
+      // stretch to. A colormap here is a guess that paints an RGB scene in
+      // false colour; deck.gl's default path draws it as it is instead.
+      const assets = [cogAsset('unknown', { roles: ['source-scene'] })]
+      dlayer.setStac(fakeStac(assets, { alpha: { colormap_name: 'viridis', assets: ['other'] } }))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render).toBeNull()
+    })
+
+    it('stretches the synthesized rescale to raster:bands statistics', async () => {
+      // A STAC 1.1 item that still uses raster extension 1.x publishes
+      // `raster:bands`, which neither stac-migrate (it only folds the field for
+      // pre-1.1 documents) nor stac-js reads. Reading only `bands` left the
+      // rescale at [0, 255], and a uint16 scene drew as one flat block of the
+      // ramp's top colour.
+      const asset = {
+        ...cogAsset('scene16'),
+        'raster:bands': [{ data_type: 'uint16', nodata: 0, statistics: { minimum: 1067, maximum: 7045 } }],
+      }
+      dlayer.setStac(fakeStac([asset], { alpha: { colormap_name: 'viridis', assets: ['other'] } }))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].render.rescale).toEqual([[1067, 7045]])
+      expect(dlayer._cogList[0].render.nodata).toContain(0)
+    })
+
+    it('still prefers bands over raster:bands where both are present', async () => {
+      const asset = {
+        ...cogAsset('both'),
+        bands: [{ data_type: 'uint16', statistics: { minimum: 10, maximum: 20 } }],
+        'raster:bands': [{ data_type: 'uint16', statistics: { minimum: 500, maximum: 900 } }],
+      }
+      dlayer.setStac(fakeStac([asset], { alpha: { colormap_name: 'viridis', assets: ['other'] } }))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].render.rescale).toEqual([[10, 20]])
+    })
+
+    it('leaves a bandless visual-role asset unrendered instead of ramping it', async () => {
+      // An RGB scene inheriting the item's first render draws as false colour;
+      // with no render deck.gl's default GPU path draws its bands as they are.
+      const assets = [cogAsset('scene', { roles: ['visual'] })]
+      dlayer.setStac(fakeStac(assets, { alpha: { colormap_name: 'viridis', assets: ['mask'] } }))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render).toBeNull()
+    })
+
+    it('leaves a three-band uint8 asset unrendered even without the visual role', async () => {
+      const asset = {
+        ...cogAsset('rgb'),
+        'raster:bands': [
+          { data_type: 'uint8' }, { data_type: 'uint8' }, { data_type: 'uint8' },
+        ],
+      }
+      dlayer.setStac(fakeStac([asset], { alpha: { colormap_name: 'viridis', assets: ['mask'] } }))
+      await dlayer.setAssets([asset])
+      expect(dlayer._cogList[0].render).toBeNull()
+    })
+
+    it('applies a render that names the visual asset outright', async () => {
+      const assets = [cogAsset('scene', { roles: ['visual'] })]
+      const renders = { rgb: { title: 'True colour', assets: ['scene'], colormap_name: 'magma' } }
       dlayer.setStac(fakeStac(assets, renders))
       await dlayer.setAssets([assets[0]])
-      expect(dlayer._cogList[0].render.colormap_name).toBe('viridis')
+      expect(dlayer._cogList[0].render.colormap_name).toBe('magma')
+      expect(dlayer._cogList[0].title).toBe('True colour')
+    })
+
+    it('draws portolan:render_order in the declared order, last on top', async () => {
+      const assets = [cogAsset('mask'), cogAsset('scene', { roles: ['visual'] })]
+      dlayer.setStac({
+        ...fakeStac(assets, {
+          rgb: { assets: ['scene'], bidx: [1, 2, 3] },
+          labels: { assets: ['mask'], colormap_name: 'viridis' },
+        }),
+        properties: { 'portolan:render_order': ['rgb', 'labels'] },
+      })
+      await dlayer._addCogAssets([], dlayer._overlayEpoch)
+      expect(overlayLayerIds(dlayer)).toEqual(['stac-cog-scene', 'stac-cog-mask'])
+    })
+
+    it('colours a categorical asset from its own class hints when no render exists', async () => {
+      const assets = [classifiedCogAsset('mask', { title: '3-class semantic mask' })]
+      dlayer.setStac(fakeStac(assets))
+      await dlayer.setAssets([assets[0]])
+      const descriptor = dlayer._cogList[0]
+      expect(descriptor.render.colormap).toEqual({ 1: [0, 158, 115, 255], 2: [213, 94, 0, 255] })
+      expect(descriptor.title).toBe('3-class semantic mask')
+    })
+
+    it('prefers the class hints over the colormap of a render that targets the asset', async () => {
+      const assets = [classifiedCogAsset('mask')]
+      const renders = {
+        labels: {
+          title: '3-class labels',
+          assets: ['mask'],
+          colormap: { 1: [255, 0, 0, 255], 2: [0, 0, 255, 255] },
+          nodata: [9],
+        },
+      }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      const descriptor = dlayer._cogList[0]
+      // Hints win for the colours; the render still supplies title and nodata.
+      expect(descriptor.render.colormap).toEqual({ 1: [0, 158, 115, 255], 2: [213, 94, 0, 255] })
+      expect(descriptor.render.nodata).toEqual([0, 9])
+      expect(descriptor.title).toBe('3-class labels')
+    })
+
+    it('takes a scalar nodata from the targeting render', async () => {
+      const assets = [classifiedCogAsset('mask')]
+      const renders = { labels: { assets: ['mask'], nodata: 9 } }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render.nodata).toEqual([0, 9])
+    })
+
+    it('keeps the class hints over a render that targets another asset', async () => {
+      const assets = [classifiedCogAsset('mask')]
+      const renders = { other: { title: 'Elevation', assets: ['dem'], colormap_name: 'viridis' } }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      const descriptor = dlayer._cogList[0]
+      expect(descriptor.render.colormap).toEqual({ 1: [0, 158, 115, 255], 2: [213, 94, 0, 255] })
+      expect(descriptor.render.colormap_name).toBeUndefined()
+    })
+
+    it('hands an asset with one unreadable hint back to its render', async () => {
+      // Colouring the readable classes alone left the mask mostly transparent
+      // and threw away the colormap that could have drawn it.
+      const assets = [cogAsset('mask', {
+        bands: [{ 'classification:classes': [
+          { value: 1, name: 'field', color_hint: '#009E73' },
+          { value: 2, name: 'boundary', color_hint: 'D55E00' },
+        ] }],
+      })]
+      const renders = { labels: { assets: ['mask'], colormap: { 1: [255, 0, 0, 255] } } }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render.colormap).toEqual({ 1: [255, 0, 0, 255] })
+    })
+
+    it('falls back to a targeting render for an asset with no class hints', async () => {
+      const assets = [cogAsset('mask')]
+      const renders = {
+        labels: { title: '3-class labels', assets: ['mask'], colormap: { 1: [255, 0, 0, 255] } },
+      }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer._cogList[0].render.colormap).toEqual({ 1: [255, 0, 0, 255] })
+      expect(dlayer._cogList[0].title).toBe('3-class labels')
+    })
+
+    it('names the legend rows from the classes when a render supplies the colours', async () => {
+      // The class names sit on the asset whether or not they carry hints, so the
+      // picker should read them on every precedence branch.
+      const assets = [cogAsset('mask', {
+        bands: [{ 'classification:classes': [
+          { value: 1, name: 'field' },
+          { value: 2, name: 'boundary' },
+        ] }],
+      })]
+      const renders = {
+        labels: { assets: ['mask'], colormap: { 1: [255, 0, 0, 255], 2: [0, 0, 255, 255] } },
+      }
+      dlayer.setStac(fakeStac(assets, renders))
+      await dlayer.setAssets([assets[0]])
+      const overlay = dlayer.getAssetOverlays().find(o => o.id === 'mask')
+      expect(overlay.legend.map(r => r.label)).toEqual(['field', 'boundary'])
+    })
+
+    it('lists the class names as a legend in the layer picker', async () => {
+      const assets = [classifiedCogAsset('mask')]
+      dlayer.setStac(fakeStac(assets))
+      await dlayer.setAssets([assets[0]])
+      const overlay = dlayer.getAssetOverlays().find(o => o.id === 'mask')
+      expect(overlay.legend).toEqual([
+        { color: 'rgb(0, 158, 115)', label: 'field' },
+        { color: 'rgb(213, 94, 0)', label: 'boundary' },
+      ])
+    })
+
+    it('gives a continuous-ramp COG no legend rows', async () => {
+      const assets = [cogAsset('dem')]
+      dlayer.setStac(fakeStac(assets, { h: { colormap_name: 'viridis', assets: ['dem'] } }))
+      await dlayer.setAssets([assets[0]])
+      expect(dlayer.getAssetOverlays().find(o => o.id === 'dem').legend).toEqual([])
     })
 
     it('a stale COG sync cannot repoint the overlay after a newer setAssets', async () => {
@@ -582,6 +1307,41 @@ describe('StacMapLayer', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       try {
         await layer.setAssets([parquetAsset({ href: 'data:application/octet-stream;base64,AAAA' })])
+      } finally {
+        warn.mockRestore()
+      }
+
+      expect(calls).toHaveLength(0)
+      expect(calls.depsLoads.count).toBe(0)
+      expect(map.sources.has('stac-parquet-0')).toBe(false)
+      expect(notices).toEqual([null, { format: 'geoparquet', reason: 'error' }])
+    })
+
+    // Portolan v0.3 (PORTO-CORE-023): a catalog may list the s3:// store as
+    // the asset's href and the browser-readable URL as an alternate. The
+    // alternate is what the map downloads.
+    it('renders an s3 parquet asset through its https alternate', async () => {
+      const calls = injectParquetDeps(layer, () => ({ exceeded: false, featureCollection: FEATURE_COLLECTION, totalRows: 1 }))
+      await layer.setAssets([parquetAsset({
+        href: 's3://example-bucket/data.parquet',
+        getAbsoluteUrl: () => 's3://example-bucket/data.parquet',
+        alternate: { https: { href: 'https://example.com/data.parquet' } },
+      })])
+
+      expect([...calls]).toEqual(['https://example.com/data.parquet'])
+      expect(map.sources.has('stac-parquet-0')).toBe(true)
+      expect(notices).toEqual([null])
+    })
+
+    it('refuses an s3 parquet asset that offers no http(s) alternate', async () => {
+      const calls = injectParquetDeps(layer, () => ({ exceeded: false, featureCollection: FEATURE_COLLECTION, totalRows: 1 }))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        await layer.setAssets([parquetAsset({
+          href: 's3://example-bucket/data.parquet',
+          getAbsoluteUrl: () => 's3://example-bucket/data.parquet',
+          alternate: { s3: { href: 's3://example-bucket/data.parquet' } },
+        })])
       } finally {
         warn.mockRestore()
       }
@@ -1452,6 +2212,319 @@ describe('StacMapLayer', () => {
         'stac-tile-0-default-line',
         'stac-tile-0-default-point',
       ])
+    })
+  })
+
+  describe('tile server resolution', () => {
+    // The central tile server resolves a PMTiles archive URL to a tileset via
+    // lookup.json, then serves vector tiles from a TileJSON document. These
+    // exercise StacMapLayer._addTileServerSource/_addTileAssets: a hit draws
+    // one vector source and never touches the PMTiles header; anything else
+    // (a miss, a failed TileJSON fetch, a raster tileset, a disagreeing
+    // `portolan:source`, or the feature being off) falls back to the direct
+    // pmtiles:// path the other describe blocks exercise.
+    const TILE_SERVER = 'https://tiles.test'
+    const okJson = (body) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+    const notOk = () => Promise.resolve({ ok: false })
+    const pmtilesAsset = (href) => ({
+      href,
+      type: 'application/vnd.pmtiles',
+      title: 'Fields',
+    })
+
+    let notices
+    let fetchMock
+    const lastNotice = () => notices[notices.length - 1]
+
+    beforeEach(() => {
+      resetLookupCache()
+      pmtilesTestHooks.header = null
+      pmtilesTestHooks.metadata = () => ({ vector_layers: [{ id: 'fields' }] })
+      notices = []
+      fetchMock = vi.fn(() => notOk())
+      vi.stubGlobal('fetch', fetchMock)
+      layer = new StacMapLayer(map, {
+        tileServerUrl: TILE_SERVER,
+        onVectorNotice: n => notices.push(n),
+      })
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('adds one vector source from a resolved tileset and never reads the PMTiles header', async () => {
+      const href = 'https://example.com/fields.pmtiles'
+      const headerSpy = vi.fn(() => ({ tileType: 1 }))
+      pmtilesTestHooks.header = headerSpy
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: { [href]: ['tileset-1'] } })
+        }
+        return okJson({
+          vector_layers: [{ id: 'fields' }],
+          'portolan:source': href,
+          tiles: [`${TILE_SERVER}/vector/tileset-1/{z}/{x}/{y}.mvt`],
+          minzoom: 0,
+          maxzoom: 14,
+        })
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      const tileSources = [...map.sources.keys()].filter(id => id.startsWith('stac-tile-'))
+      expect(tileSources).toEqual(['stac-tile-0'])
+      // The TileJSON is inlined, not referenced by url, so MapLibre does not
+      // fetch the same document a second time.
+      expect(map.sources.get('stac-tile-0')).toEqual({
+        type: 'vector',
+        tiles: [`${TILE_SERVER}/vector/tileset-1/{z}/{x}/{y}.mvt`],
+        minzoom: 0,
+        maxzoom: 14,
+      })
+      expect(headerSpy).not.toHaveBeenCalled()
+      // The source alone proves little. _addOverlaySource runs before the
+      // rest of _addTileServerSource, so a throw after it leaves the source
+      // on the map with no layer to draw it, and _addTileAssets swallows
+      // that throw. Assert the layer the source exists for.
+      const tileLayers = [...map.layers.keys()].filter(id => id.startsWith('stac-tile-0'))
+      expect(tileLayers.length).toBeGreaterThan(0)
+    })
+
+    // The service can resolve an archive and then fail to serve its tiles.
+    // The lookup and the TileJSON are static documents, and the tiles come
+    // from the gateway, so the gateway alone can fail after the map commits.
+    describe('tiles that fail after the source lands', () => {
+      const href = 'https://example.com/fields.pmtiles'
+
+      function serveTileServer() {
+        fetchMock.mockImplementation((url) => {
+          if (url.includes('/lookup')) {
+            return okJson({ by_href: { [href]: ['tileset-1'] } })
+          }
+          return okJson({
+            vector_layers: [{ id: 'fields' }],
+            'portolan:source': href,
+            tiles: [`${TILE_SERVER}/vector/tileset-1/{z}/{x}/{y}.mvt`],
+          })
+        })
+      }
+
+      it('registers one error listener across rebuilds', async () => {
+        serveTileServer()
+        await layer.setAssets([pmtilesAsset(href)])
+        expect(map.listeners.get('error')).toHaveLength(1)
+
+        // A basemap or style switch tears the overlays down and re-adds
+        // them, which runs _addTileServerSource again for the same map.
+        await layer.readdAfterStyleChange()
+        await layer.readdAfterStyleChange()
+        expect(map.listeners.get('error')).toHaveLength(1)
+      })
+
+      it('reads the archive directly after a tile error', async () => {
+        serveTileServer()
+        await layer.setAssets([pmtilesAsset(href)])
+        expect(map.sources.get('stac-tile-0').type).toBe('vector')
+        expect(isTileServerUnusable(href)).toBe(false)
+
+        pmtilesTestHooks.header = () => ({ tileType: 1 })
+        map.fire('error', { sourceId: 'stac-tile-0', error: new Error('tile 500') })
+        // The handler rebuilds, which awaits. Let it settle.
+        await new Promise(resolve => setTimeout(resolve, 0))
+
+        expect(isTileServerUnusable(href)).toBe(true)
+        expect(map.sources.get('stac-tile-0').url).toBe(`pmtiles://${href}`)
+      })
+
+      it('ignores an error from a source it does not serve', async () => {
+        serveTileServer()
+        await layer.setAssets([pmtilesAsset(href)])
+
+        map.fire('error', { sourceId: 'some-basemap', error: new Error('nope') })
+        map.fire('error', { error: new Error('no source at all') })
+        await new Promise(resolve => setTimeout(resolve, 0))
+
+        expect(isTileServerUnusable(href)).toBe(false)
+        expect(map.sources.get('stac-tile-0').type).toBe('vector')
+      })
+
+      it('reports a notice instead of falling back when the reader forbids it', async () => {
+        layer = new StacMapLayer(map, {
+          tileServerUrl: TILE_SERVER,
+          tileServerFallbackToPmtiles: false,
+          onVectorNotice: n => notices.push(n),
+        })
+        serveTileServer()
+        await layer.setAssets([pmtilesAsset(href)])
+
+        map.fire('error', { sourceId: 'stac-tile-0', error: new Error('tile 500') })
+        await new Promise(resolve => setTimeout(resolve, 0))
+
+        expect(lastNotice()).toEqual({ reason: VECTOR_NOTICE_TILE_SERVER })
+        expect(isTileServerUnusable(href)).toBe(false)
+      })
+    })
+
+    it('falls back to the pmtiles:// source on a lookup miss', async () => {
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: {} })
+        }
+        return notOk()
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      expect(map.sources.get('stac-tile-0')).toEqual({ type: 'vector', url: `pmtiles://${href}` })
+    })
+
+    it('falls back to the pmtiles:// source when the TileJSON fetch fails', async () => {
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: { [href]: ['tileset-1'] } })
+        }
+        return notOk()
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      expect(map.sources.get('stac-tile-0')).toEqual({ type: 'vector', url: `pmtiles://${href}` })
+    })
+
+    it('falls back to the pmtiles:// source when the TileJSON has no vector_layers', async () => {
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: { [href]: ['tileset-1'] } })
+        }
+        return okJson({ tiles: ['https://tiles.test/x/{z}/{x}/{y}.pbf'] })
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      expect(map.sources.get('stac-tile-0')).toEqual({ type: 'vector', url: `pmtiles://${href}` })
+    })
+
+    it('falls back to the pmtiles:// source when portolan:source disagrees with the asset href', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: { [href]: ['tileset-1'] } })
+        }
+        return okJson({ vector_layers: [{ id: 'fields' }], 'portolan:source': 'https://example.com/other.pmtiles' })
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      expect(map.sources.get('stac-tile-0')).toEqual({ type: 'vector', url: `pmtiles://${href}` })
+      warn.mockRestore()
+    })
+
+    it('never fetches the lookup and goes straight to PMTiles when tileServerUrl is null', async () => {
+      layer = new StacMapLayer(map, {
+        tileServerUrl: null,
+        onVectorNotice: n => notices.push(n),
+      })
+      const href = 'https://example.com/fields.pmtiles'
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(map.sources.get('stac-tile-0')).toEqual({ type: 'vector', url: `pmtiles://${href}` })
+    })
+
+    it('posts a tileServer notice and adds no source when fallback is disabled', async () => {
+      layer = new StacMapLayer(map, {
+        tileServerUrl: TILE_SERVER,
+        tileServerFallbackToPmtiles: false,
+        onVectorNotice: n => notices.push(n),
+      })
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: {} })
+        }
+        return notOk()
+      })
+
+      await layer.setAssets([pmtilesAsset(href)])
+
+      const tileSources = [...map.sources.keys()].filter(id => id.startsWith('stac-tile-'))
+      expect(tileSources).toEqual([])
+      expect(lastNotice()).toEqual({ reason: 'tileServer' })
+    })
+
+    it('a stale tile-server continuation cannot replace the newer call\'s source and layers', async () => {
+      let release
+      let reached
+      const lookupStarted = new Promise(resolve => { reached = resolve })
+      const gate = new Promise(resolve => { release = resolve })
+      let lookupCalls = 0
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json') && lookupCalls === 0) {
+          lookupCalls++
+          reached()
+          return gate.then(() => ({ ok: true, json: () => Promise.resolve({ by_href: {} }) }))
+        }
+        return notOk()
+      })
+
+      const first = layer.setAssets([pmtilesAsset('https://example.com/slow.pmtiles')])
+      await lookupStarted // call A is now suspended inside the lookup fetch
+      const second = layer.setAssets([xyzVectorAsset()])
+      await second
+      release()
+      await first
+
+      // The newer call's state wins, exactly as in the PMTiles-header race
+      // above: its meta entry, its XYZ source spec, and exactly its three
+      // default layers — nothing pushed by A's continuation.
+      expect(layer._overlayAssetMeta).toHaveLength(1)
+      expect(layer._overlayAssetMeta[0].title).toBe('Test tiles')
+      const tileSources = [...map.sources.keys()].filter(id => id.startsWith('stac-tile-'))
+      expect(tileSources).toEqual(['stac-tile-0'])
+      expect(map.sources.get('stac-tile-0').tiles).toEqual(['https://example.com/tiles/{z}/{x}/{y}.pbf'])
+      expect(layer._overlayLayerIds).toEqual([
+        'stac-tile-0-default-fill',
+        'stac-tile-0-default-line',
+        'stac-tile-0-default-point',
+      ])
+    })
+
+    it('binds a style naming the pmtiles archive URL to a tile-server-backed source', async () => {
+      const href = 'https://example.com/fields.pmtiles'
+      fetchMock.mockImplementation((url) => {
+        if (url.includes('/lookup.json')) {
+          return okJson({ by_href: { [href]: ['tileset-1'] } })
+        }
+        return okJson({
+          vector_layers: [{ id: 'fields' }],
+          'portolan:source': href,
+          tiles: [`${TILE_SERVER}/vector/tileset-1/{z}/{x}/{y}.mvt`],
+        })
+      })
+      await layer.setAssets([pmtilesAsset(href)])
+
+      layer.applyGlStyle({
+        version: 8,
+        sources: { data: { type: 'vector', url: `pmtiles://${href}` } },
+        layers: [{
+          id: 'fields-fill',
+          type: 'fill',
+          source: 'data',
+          'source-layer': 'fields',
+          paint: { 'fill-color': '#0f0' },
+        }],
+      })
+
+      expect(layer._overlayLayerIds).toEqual(['fields-fill'])
+      const styled = map.layers.get('fields-fill')
+      expect(styled.source).toBe('stac-tile-0')
+      expect(styled['source-layer']).toBe('fields')
     })
   })
 })

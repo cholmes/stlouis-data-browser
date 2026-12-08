@@ -56,6 +56,7 @@
     "user": "User"
   },
   "browse": "Browse",
+  "builtOn": "built on",
   "cancel": "Cancel",
   "catalog": {
     "license": "License",
@@ -124,6 +125,34 @@
     "storeAs": "Store code as:",
     "installDependencies": "Install dependencies:"
   },
+  "externalInfo": "This {type} is provided by an external data source.",
+  "externalRecovery": {
+    "cancelled": "The redirect was cancelled. Use the link above to open the catalog.",
+    "dataHost": "The host {host} serves a website, not data. The data for this path is served by {dataHost}.",
+    "found": "The requested URL could not be loaded, but a catalog was found here:",
+    "options": "The requested URL could not be loaded. A catalog was found at more than one URL. Please pick the one you meant:",
+    "redirect": "Redirecting in {seconds} second... | Redirecting in {seconds} seconds..."
+  },
+  "favorites": {
+    "add": "Add to favorites",
+    "empty": "No favorites have been added yet. To add favorites, use the 'Favorite' button on the page of a catalog, collection, or item.",
+    "export": "Export",
+    "exportDescription": "Export the favorites to a file, e.g. to import them in another browser.",
+    "exportFormats": {
+      "csv": "CSV",
+      "excel": "Excel",
+      "json": "JSON",
+      "stac": "STAC Catalog"
+    },
+    "import": "Import",
+    "importDescription": "Import favorites from a file that was exported before.",
+    "importInvalid": "The selected file does not contain favorites.",
+    "imported": "{count} new favorites were imported.",
+    "label": "Favorite",
+    "localOnly": "Favorites are stored only locally in this web browser. They are not synchronized across devices or browsers.",
+    "remove": "Remove from favorites",
+    "title": "Favorites"
+  },
   "featureExperimental": "This feature is still experimental and may give unexpected results!",
   "features": {
     "empty": "No features available.",
@@ -138,7 +167,8 @@
   },
   "goBack": {
     "description": "Go back to the {type}",
-    "label": "Back"
+    "label": "Back",
+    "refererDescription": "Go back to the last visited page in the catalog"
   },
   "goToCollection": {
     "description": "Go to the associated collection",
@@ -155,8 +185,16 @@
     "api": "API",
     "catalog": "Static Catalog",
     "load": "Load",
+    "portolanRegistry": "Portolan registry",
+    "registryCollections": "{count} collection | {count} collections",
+    "registryCountsPartial": "{counts} so far",
+    "registryFeatures": "{count} feature | {count} features",
+    "registryLoading": "Loading the Portolan registry…",
+    "registryUnavailable": "Could not load the Portolan registry. You can still enter a catalog URL above.",
+    "selectFromRegistry": "... or select a catalog from the {registry}:",
+    "searchRegistry": "Search the registry by name or URL",
+    "searchRegistryNoMatch": "No registered catalog matches \"{query}\".",
     "selectStacIndex": "... or select one from {stacIndex}:",
-    "selectPortolan": "... or select a Portolan catalog:",
     "specifyCatalog": "Please enter a Portolan catalog.json file",
     "urlInvalid": "The URL is invalid.",
     "urlMissingHost": "The URL is missing a host.",
@@ -211,10 +249,17 @@
       "westLon": "West Longitude"
     },
     "close": "Close",
+    "displayLimit": {
+      "message": "This dataset is very large and displaying it may slow down or freeze the browser.",
+      "showAnyway": "Show anyway",
+      "title": "Large dataset"
+    },
     "fit": "Fit to extent",
+    "focusHint": "Click or tap the map to zoom and pan",
     "layers": {
       "base": "Base Layers",
       "footprint": "Footprint",
+      "overflow": "{count} more layer(s) not shown",
       "title": "Layers",
       "unnamed": "Unnamed #{id}"
     },
@@ -230,8 +275,21 @@
     "vectorFallback": {
       "loadError": "Could not load the GeoParquet data for display.",
       "reprojectionFailed": "None of the features could be placed on the map. The file declares {crs}, but its coordinates fall outside that system — the declared CRS may not match the data.",
+      "tileServer": "The tile server does not serve this layer, and direct file access is switched off, so it is not on the map.",
       "tooBig": "GeoParquet file is too large to load on the map ({size} MB, limit {maxSize} MB).",
       "tooLarge": "GeoParquet data has {count} features — too many to show on the map directly (limit: {max})."
+    },
+    "zarr": {
+      "chunkShape": "{title} is not chunked for map display. One map tile would read {factor} times the data that it draws, so the browser does not show it.",
+      "codec": "{title} is compressed with {codecs}. The browser cannot decode that.",
+      "crs": "{title} uses the projection {projection}. The browser cannot reproject that.",
+      "loadError": "Could not load the Zarr data for display.",
+      "noGeo": "{title} declares no spatial reference, so the browser cannot place it on the map.",
+      "orderAxes": "{title} does not store its spatial dimensions {y} and {x} as its last two axes, in that order. The browser cannot transpose an array, so it cannot show this one.",
+      "orderColumnMajor": "{title} is stored column by column (Fortran order). The browser can only draw an array stored row by row.",
+      "orderTranspose": "{title} has a transpose codec that reorders its axes to {order}. The browser can only draw an array stored row by row.",
+      "zoomIn": "Zoom in to level {zoom} to see this Zarr data.",
+      "zoomInNoOverviews": "This Zarr store has no overviews, so it draws only from zoom level {zoom}. Zoom in to see it."
     },
     "zoom": {
       "in": {
@@ -265,9 +323,31 @@
     "next": "Next ›",
     "previous": "‹ Previous"
   },
+  "parquet": {
+    "allColumns": "All columns",
+    "dataPreview": "Data Preview",
+    "filterPlaceholder": "Filter rows...",
+    "globUnresolved": "Unable to preview: the href is a pattern over many files, and the collection's item metadata does not name a file for it.",
+    "loadFailed": "Failed to load parquet data: {message}",
+    "loadedRowCount": "{loaded} / {total} row | {loaded} / {total} rows",
+    "loadingMetadata": "Loading metadata...",
+    "loadingRows": "Loading row ({count})... | Loading rows ({count})...",
+    "networkError": "Unable to preview: cross-origin access not allowed or network error.",
+    "pageRows": "Row {from}–{to} of {total} | Rows {from}–{to} of {total}",
+    "partitionedData": "Partitioned data | Partitioned data ({count} file) | Partitioned data ({count} files)",
+    "partitionPreview": "Preview of the only partition: {name}. | Preview of the first of {count} partitions: {name}.",
+    "partitionLoadedRowCount": "{loaded} of {total} row in this partition | {loaded} of {total} rows in this partition",
+    "partitionRowCount": "{count} row in this partition | {count} rows in this partition",
+    "retry": "Retry",
+    "rowCount": "{count} row | {count} rows",
+    "showingOf": "Showing first {loaded} of {total} row | Showing first {loaded} of {total} rows",
+    "zoomToFeature": "Zoom to feature"
+  },
   "poweredBy": "Powered by {link}",
   "programming": {
     "csharp": "C#",
+    "curl": "cURL",
+    "go": "Go",
     "java": "Java",
     "javascript": "JavaScript",
     "python": "Python",
@@ -303,6 +383,7 @@
   "reset": "Reset",
   "search": {
     "addCollections": "Press enter to add a collection",
+    "addDate": "Add date",
     "addFilter": "Add filter",
     "additionalFilters": "Additional filters",
     "addItemIds": "Press enter to add an Item ID",
@@ -321,6 +402,7 @@
     "arrayOverlapsDescription": "Array contains at least one of the specified values",
     "between": "between",
     "betweenOperatorDescription": "Tests whether a numeric field value lies within the given range. The given range is inclusive.",
+    "collectionsRequired": "Select at least one collection to search for items.",
     "dateDescription": "All times in Coordinated Universal Time (UTC).",
     "disabledDueToSingleDate": "This filter is disabled because the collection has a single date and time as temporal extent.",
     "droppedFilters": "The following filters are not supported here and were removed: {filters}.",
@@ -358,6 +440,7 @@
     "notFullySupported": "Not all of the options may be supported.",
     "notSupported": "Item Search is not supported by the API.",
     "placeholder": "Search...",
+    "removeDate": "Remove date",
     "selectCollections": "Select one or multiple collections...",
     "selectDateRange": "Select date range",
     "selectForItemSearch": "Select for Item Search",
@@ -389,6 +472,7 @@
     "conformanceClasses": "Conformance Classes",
     "detailsAboutSource": "Details about the STAC source",
     "extension": "Extension",
+    "externalData": "External data source",
     "fileFormat": "File Format",
     "id": "ID",
     "invalid": "Invalid",
@@ -450,6 +534,7 @@
   "stacAssets": "Asset | Assets",
   "stacCatalog": "Catalog | Catalogs",
   "stacCollection": "Collection | Collections",
+  "stacEntity": "resource | resources",
   "stacItem": "Item | Items",
   "submit": "Submit",
   "switchToDarkMode": "Switch to dark mode",

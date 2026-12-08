@@ -26,6 +26,17 @@
               >
                 {{ layer.title }}
               </b-form-checkbox>
+              <!-- A categorical raster is unreadable without the class names,
+                   so the swatches sit under the layer they belong to. -->
+              <ul v-if="layer.legend && layer.legend.length > 0" class="layer-legend">
+                <li v-for="(entry, i) in layer.legend" :key="i">
+                  <span class="legend-swatch" :style="{ backgroundColor: entry.color }" />
+                  {{ entry.label }}
+                </li>
+              </ul>
+            </li>
+            <li v-if="overflowCount > 0" class="layer-overflow">
+              {{ $t('mapping.layers.overflow', { count: overflowCount }) }}
             </li>
           </ul>
         </section>
@@ -66,6 +77,7 @@ export default {
       buttonId: null,
       selectedIndex: this.activeBasemapIndex,
       overlayLayers: [],
+      overflowCount: 0,
     };
   },
   computed: {
@@ -92,8 +104,10 @@ export default {
     update() {
       if (!this.stacLayer) {
         this.overlayLayers = [];
+        this.overflowCount = 0;
         return;
       }
+      this.overflowCount = this.stacLayer.getCogOverflowCount();
       const footprintIds = this.stacLayer.getFootprintLayerIds();
       const childrenIds = this.stacLayer.getChildrenLayerIds();
       const layers = [];
@@ -124,6 +138,8 @@ export default {
     toggleOverlay(layer, visible) {
       if (layer.type === 'deckgl') {
         this.stacLayer.setCogVisible(layer.id, visible);
+      } else if (layer.asset) {
+        this.stacLayer.setOverlayVisible(layer.id, visible);
       } else {
         const val = visible ? 'visible' : 'none';
         for (const id of layer.layerIds) {
@@ -175,6 +191,40 @@ export default {
     li {
       padding-left: 0.5em;
     }
+
+    li.layer-overflow {
+      padding-left: 1.75em;
+      font-size: 0.8rem;
+      font-style: italic;
+      opacity: 0.75;
+    }
+  }
+
+  .layer-legend {
+    padding-left: 1.75em;
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-left: 0;
+      font-size: 0.75rem;
+      line-height: 1.6;
+      // A class name is catalog text of any length. Clip it so one row cannot
+      // stretch the picker past the map.
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+  }
+
+  .legend-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+    border: 1px solid rgba(0, 0, 0, 0.2);
+    flex-shrink: 0;
   }
 }
 

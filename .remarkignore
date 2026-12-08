@@ -1,0 +1,5 @@
+# Fork-owned. Ops-synced files are linted (and fixed) in portolan-ops, not here;
+# this list keeps remark off files this repo cannot change.
+AGENTS.md
+CLAUDE.md
+.github/pull_request_template.md

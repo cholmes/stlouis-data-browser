@@ -2,24 +2,28 @@
 * Homepage / catalog index tests.
 *
 * Verifies the STAC Browser landing page: catalog list rendering, search input,
-* navigation to a catalog, and STAC Index entry clicks.
+* navigation to a catalog, and registry entry clicks.
 *
-* Fixtures: tests/fixtures/catalogs.json (synthetic STAC Index entries)
+* Fixtures: tests/fixtures/templates/registry.json (synthetic Portolan registry export)
 */
 import { test, expect } from './fixtures.js';
 import { HOME_PATH, mockStacResource } from './helpers.js';
 import StaticCatalog from '../fixtures/instances/static.js';
 import fs from 'fs';
-const catalogs = JSON.parse(fs.readFileSync(
-  new URL('../fixtures/templates/catalogs.json', import.meta.url), 'utf-8'
+const registry = JSON.parse(fs.readFileSync(
+  new URL('../fixtures/templates/registry.json', import.meta.url), 'utf-8'
 ));
+// The list drops catalogs the registry has removed, so it is shorter than the export.
+const listedCatalogs = registry.links.filter(
+  link => link.rel === 'child' && link['portolan_registry:status'] !== 'removed'
+);
 import CONFIG from '../../config.js';
 
 test.describe('STAC Browser Data Source Selection', () => {
-  // ensure every test uses the mocked STAC Index response
+  // ensure every test uses the mocked registry response
   test.beforeEach(async ({ worker }) => {
-    // App loads catalogs from /catalogs.json (relative to BASE_URL)
-    await mockStacResource(worker, '**/catalogs.json', catalogs);
+    // App loads the catalog list from CONFIG.registryUrl
+    await mockStacResource(worker, CONFIG.registryUrl, registry);
   });
   test('should load the data source selection successfully', async ({ page }) => {
     // Navigate to the data source selection (STAC Index already mocked in beforeEach)
@@ -37,15 +41,21 @@ test.describe('STAC Browser Data Source Selection', () => {
     const count = await indexButtons.count();
     expect(count).toBeGreaterThan(10);
     
-    // each entry should have a title and mention either API or Catalog
-    await Promise.all(Array.from({ length: count }, (_, i) => {
-      const btn = indexButtons.nth(i);
-      return Promise.all([
-        expect(btn.locator('strong')).toHaveCount(1),
-        // the button text should include 'API' or 'Catalog' indicating badge
-        expect(btn).toContainText(/API|Catalog/i)
-      ]);
-    }));
+    // every entry should have a title
+    await Promise.all(Array.from({ length: count }, (_, i) =>
+      expect(indexButtons.nth(i).locator('strong')).toHaveCount(1)
+    ));
+
+    // Only API entries carry a badge; a static catalog is shown without one. Count
+    // the badges rather than the button text, which would also match a title that
+    // happens to contain the word.
+    const apiCatalogs = listedCatalogs.filter(
+      link => link['portolan_registry:api_type'] === 'api'
+    );
+    expect(apiCatalogs.length).toBeGreaterThan(0);
+    const badges = page.locator('.stac-index button .badge');
+    await expect(badges).toHaveCount(apiCatalogs.length);
+    await expect(badges.first()).toHaveText(/API/i);
   });
   
   test('should render language dropdown with flag icon and correct defaults', async ({ page }) => {
@@ -160,7 +170,7 @@ test.describe('STAC Browser Data Source Selection', () => {
     
     await page.goto(HOME_PATH);
     const indexButtons = page.locator('.stac-index button');
-    await expect(indexButtons).toHaveCount(catalogs.length);
+    await expect(indexButtons).toHaveCount(listedCatalogs.length);
     
     // Click the first entry in the STAC index
     await indexButtons.first().click();
@@ -173,6 +183,47 @@ test.describe('STAC Browser Data Source Selection', () => {
     await expect(page).toHaveTitle(new RegExp(expectedTitle, 'i'));
   });
   
+  test('the registry search box filters the catalog list', async ({ page }) => {
+    await page.goto(HOME_PATH);
+    const indexButtons = page.locator('.stac-index button');
+    await expect(indexButtons).toHaveCount(listedCatalogs.length);
+
+    const search = page.getByRole('searchbox', { name: /search the registry/i });
+    await expect(search).toBeVisible();
+
+    // Every word must match. "dem" alone matches two catalogs, "japan dem" one.
+    await search.fill('dem');
+    await expect(indexButtons).toHaveCount(2);
+    await search.fill('japan dem');
+    await expect(indexButtons).toHaveCount(1);
+    await expect(indexButtons.first()).toContainText('Japan DEM Catalog');
+
+    // The registry id and the URL are searchable, not only the title.
+    await search.fill('kelp-forest-api');
+    await expect(indexButtons).toHaveCount(1);
+    await search.fill('euro-sat');
+    await expect(indexButtons).toHaveCount(1);
+    await expect(indexButtons.first()).toContainText('EuroSat Catalog');
+
+    // A removed catalog stays hidden even when the query names it.
+    await search.fill('retired');
+    await expect(indexButtons).toHaveCount(0);
+    await expect(page.getByText('No registered catalog matches "retired".')).toBeVisible();
+
+    await search.fill('');
+    await expect(indexButtons).toHaveCount(listedCatalogs.length);
+  });
+
+  test('typing a catalog URL does not filter the registry list', async ({ page }) => {
+    await page.goto(HOME_PATH);
+    const indexButtons = page.locator('.stac-index button');
+    await expect(indexButtons).toHaveCount(listedCatalogs.length);
+
+    const input = page.getByRole('textbox', { name: /please enter a portolan catalog/i });
+    await input.fill('https://data.example/catalog.json');
+    await expect(indexButtons).toHaveCount(listedCatalogs.length);
+  });
+
   test('language switch persists across navigation', async ({ page }) => {
     await page.goto(HOME_PATH);
     const languageButton = page.getByRole('button', { name: /language/i });

@@ -1,7 +1,27 @@
 import { STACReference } from 'stac-js';
 import { PMTiles, SharedPromiseCache } from 'pmtiles';
 import { pmtilesProtocol } from './MapMixin.js';
-import { resolveRenders, makeRenderTileLoader } from '../../utils/renders.js';
+import {
+  resolveTileset,
+  tilejsonUrl,
+  loadVectorTilejson,
+  tilejsonLayerNames,
+  markTileServerUnusable,
+} from '../../utils/tileServer.js';
+import {
+  resolveRenders, makeRenderTileLoader, renderFromClassification,
+  classificationClasses, discreteLegend, assetBands, synthesizeRgbRender, canInheritRender,
+  withAssetEmptiness,
+} from '../../utils/renders.js';
+import { orderedRenderLayers } from '../../utils/renderOrder.js';
+import { isHttpZarrHref, isZarrAsset } from '../../utils/zarrSource.js';
+import { fetchableAssetHref } from '../../utils/fetchableHref.js';
+import { registerGeostationary } from '../../utils/projGeostationary.js';
+import {
+  makeZarrLayerProps, zarrDescriptors, ZARR_NOTICE_ERROR, ZARR_NOTICE_ZOOM_IN,
+} from '../../utils/zarrLayers.js';
+import { openCog } from '../../utils/cogSource.js';
+import { allowWebMercatorOverflow } from '../../utils/cogProjection.js';
 // Import the @developmentseed/geotiff decode worker via Vite's `?worker` suffix
 // (not a side-effect `import`): the library declares `sideEffects: false`, so a
 // bare re-export gets tree-shaken to an empty worker in production builds. The
@@ -12,14 +32,25 @@ import CogDecoderWorker from '@developmentseed/geotiff/pool/worker?worker';
 // parquetShared is hyparquet-free, so importing it statically keeps hyparquet
 // out of the map bundle (it stays behind the lazy _loadParquetDeps chunk).
 import {
-  isParquetAsset,
+  isLoadableParquetAsset,
   MAX_MAP_FEATURES,
   MAX_MAP_PARQUET_BYTES,
   VECTOR_NOTICE_ERROR,
   VECTOR_NOTICE_REPROJECTION,
+  VECTOR_NOTICE_TILE_SERVER,
   VECTOR_NOTICE_TOO_BIG,
   VECTOR_NOTICE_TOO_LARGE,
 } from '../../utils/parquetShared.js';
+// The asset predicates live in utils/mapAssets.js so HrefActions can share
+// them (its "Show on map" button must track what this layer renders) without
+// importing this module and the map bundle behind it.
+import {
+  assetHref,
+  isCogAsset,
+  isPmtilesAsset,
+  isXyzVectorAsset,
+  isTileJsonAsset,
+} from '../../utils/mapAssets.js';
 
 const sharedCache = new SharedPromiseCache(300);
 
@@ -54,23 +85,6 @@ const CHILDREN_FILL_LAYER = 'stac-children-fill';
 const CHILDREN_LINE_LAYER = 'stac-children-line';
 const CHILDREN_POINT_LAYER = 'stac-children-point';
 
-const COG_MIME_TYPES = [
-  'image/tiff',
-  'image/tiff; application=geotiff',
-  'image/tiff; application=geotiff; profile=cloud-optimized',
-  'image/vnd.stac.geotiff',
-  'application/x-geotiff',
-];
-
-const PMTILES_MIME_TYPES = [
-  'application/vnd.pmtiles',
-];
-
-const MVT_MIME_TYPES = [
-  'application/vnd.mapbox-vector-tile',
-  'application/x-protobuf',
-];
-
 // Style source types that can never stand in for a collection's data source.
 // A raster backdrop or a DEM the publisher shipped in the style document is
 // its own thing; only a vector source (or a URL-bearing geojson one) is a
@@ -82,10 +96,6 @@ const SELF_CONTAINED_SOURCE_TYPES = ['raster', 'raster-dem', 'image', 'video'];
 // exists so the field dimension of the cache key cannot accumulate a copy per
 // style the user tries.
 const PARQUET_CACHE_MAX = 3;
-
-function assetHref(asset) {
-  return asset.getAbsoluteUrl?.() || asset.href || '';
-}
 
 // GeoParquet asset hrefs come straight from untrusted STAC metadata and are
 // downloaded whole, so only http(s) is allowed — a `data:` URL would inline
@@ -102,6 +112,13 @@ function isHttpHref(url) {
   }
 }
 
+// A raster that reads as an overlay rather than a picture: one band of
+// metadata, or classification classes. Drawn above the pictures when the item
+// declares no order of its own.
+function isOverlayAsset(asset) {
+  return assetBands(asset).length === 1 || classificationClasses(asset).length > 0;
+}
+
 // Pick the cheapest COG asset to display. Prefers display-optimized assets:
 // the `visual`/`overview` role, Web Mercator (EPSG:3857 → no client reprojection),
 // and an 8-bit data type (cheap decode). Higher score wins; ties keep input order.
@@ -113,7 +130,7 @@ function pickDisplayAsset(cogAssets) {
     if (roles.includes('overview')) {s += 4;}
     const code = a['proj:code'] || a.proj_code;
     if (code === 'EPSG:3857') {s += 2;}
-    const dtype = (a.bands || [])[0]?.data_type;
+    const dtype = assetBands(a)[0]?.data_type;
     if (dtype === 'uint8') {s += 1;}
     return s;
   };
@@ -131,18 +148,51 @@ export function isGlobalBbox(bbox) {
   return lonSpan >= 300;
 }
 
-function isCogAsset(asset) {
-  const type = asset.type || '';
-  return COG_MIME_TYPES.some(mt => type.includes(mt));
-}
-
 function cogKey(asset) {
   return asset.getKey?.() ?? asset.key;
 }
 
 // The layer picker lists at most this many COG overlays. "Show on map" for a
 // COG beyond the cap swaps it in, evicting the last (non-active) listed entry.
-const COG_LAYER_CAP = 8;
+// Listing is cheap (a descriptor decodes only once it is switched on), so the
+// cap keeps the picker readable rather than bounding memory. Dropped entries
+// are counted (see getCogOverflowCount).
+const COG_LAYER_CAP = 16;
+
+// The same cap over a store's variables.
+//
+// A Zarr store names one variable per measurement, and a weather archive names
+// twenty-five of them. Listing them all is cheap, but the picker stops being
+// readable and every entry switched on costs a 64 MB tile cache and sixteen
+// requests in flight, so the Zarr variables are counted against the COG cap
+// too.
+//
+// A visible descriptor is kept whatever the cap says: it is either the
+// variable the user selected or the one the render was written for, and
+// dropping it would leave the map blank with a layer switched on. The rest
+// fill what is left of the cap in list order.
+//
+// The cap is shared with the COGs the picker already lists, not granted again:
+// one picker has one budget, and counting the variables against a cap of their
+// own listed sixteen of them beside sixteen COGs.
+//
+// @param listed How many entries the picker already holds.
+// @returns The descriptors to list, and how many were left out.
+function capZarrList(list, listed = 0) {
+  const cap = Math.max(0, COG_LAYER_CAP - listed);
+  if (list.length <= cap) {return { descriptors: list, overflow: 0 };}
+  const kept = [];
+  let budget = cap - list.filter(d => d.visible).length;
+  for (const descriptor of list) {
+    if (descriptor.visible) {
+      kept.push(descriptor);
+    } else if (budget > 0) {
+      kept.push(descriptor);
+      budget--;
+    }
+  }
+  return { descriptors: kept, overflow: list.length - kept.length };
+}
 
 // Normalize a PMTiles source URL for comparison. Strips the `pmtiles://`
 // prefix and resolves relative URLs to absolute so that a style source URL
@@ -164,26 +214,6 @@ function normalizePmtilesUrl(url, base) {
     /* leave as-is if it can't be resolved */
   }
   return u;
-}
-
-function isPmtilesAsset(asset) {
-  const type = asset.type || '';
-  const href = assetHref(asset);
-  return PMTILES_MIME_TYPES.some(mt => type.includes(mt)) || href.endsWith('.pmtiles');
-}
-
-function isXyzVectorAsset(asset) {
-  const type = asset.type || '';
-  const href = assetHref(asset);
-  if (!href.includes('{z}') || !href.includes('{x}') || !href.includes('{y}')) {return false;}
-  return MVT_MIME_TYPES.some(mt => type.includes(mt));
-}
-
-function isTileJsonAsset(asset) {
-  const type = asset.type || '';
-  const roles = Array.isArray(asset.roles) ? asset.roles : [];
-  if (!type.startsWith('application/json')) {return false;}
-  return roles.includes('tiles');
 }
 
 // Feature count declared in STAC metadata (asset first, then its collection/
@@ -223,7 +253,9 @@ function preferredTileAssets(assets) {
 // rendering is skipped entirely; GeoParquet is only the no-tiles fallback.
 function preferredVisualAssets(assets) {
   const tileAssets = preferredTileAssets(assets);
-  const parquetAssets = tileAssets.length > 0 ? [] : assets.filter(isParquetAsset);
+  // isLoadableParquetAsset, not isParquetAsset: the direct renderer downloads
+  // one file, so a glob asset stays off the map and in the table preview.
+  const parquetAssets = tileAssets.length > 0 ? [] : assets.filter(isLoadableParquetAsset);
   return { tileAssets, parquetAssets };
 }
 
@@ -237,15 +269,55 @@ export default class StacMapLayer {
     this.layerIds = [];
     this.sourceIds = [];
     this._cogList = [];
+    // COG assets the layer picker had to leave out (see COG_LAYER_CAP).
+    this._cogOverflow = 0;
+    // The notice currently on the map, and whether a Zarr refusal is what put
+    // it there. See _postNotice.
+    this._activeNotice = null;
+    this._zarrRefusalShown = false;
+    // COG id -> a promise of its COGLayer props. The promise, not the resolved
+    // props, so two overlapping syncs share one header open: the second finds
+    // the first's entry and awaits it instead of opening the COG again. An
+    // open that fails deletes its entry, so the next sync retries it.
     this._cogLayerCache = new Map();
+    // Bumped by every _syncCogLayers call. A run whose number is no longer the
+    // current one was superseded while it awaited, and stops. The overlay
+    // epoch does not cover this: setCogVisible toggles a layer without any
+    // teardown, so it never bumps the epoch.
+    this._cogSyncSeq = 0;
+    // True when the last sync failed to open at least one visible COG. setAssets
+    // reads it, so a failed run does not record its signature as a success.
+    this._cogSyncFailed = false;
+    // Zarr layers held back below their minimum zoom, and the one map listener
+    // that re-checks them as the user zooms. See _noticeZarrZoom.
+    this._zarrHeld = [];
+    this._zarrZoomHandler = null;
+    this._zarrZoomNoticeShown = false;
     this._assetsSig = null;
     this._deckOverlay = null;
     this._overlayLayerIds = [];
     this._overlaySourceIds = [];
     this._overlayAssetMeta = [];
+    // source id -> the PMTiles archive URL the source stands for. A
+    // tile-server source carries a TileJSON URL, not a `pmtiles://` one, so
+    // the style matcher in applyGlStyle cannot find it by its own URL. This
+    // map keeps the archive URL a collection's style refers to, on both the
+    // tile-server path and the direct PMTiles path.
+    this._sourceArchiveHref = {};
+    // Source ids the central tile server serves, and the one map listener
+    // that watches them for tile errors. See _watchTileServerErrors.
+    this._tileServerSourceIds = new Set();
+    this._tileServerErrorHandler = null;
     // sourceId -> the layer ids currently on the map for it. Ownership is
     // explicit because style-authored ids follow no naming convention of ours.
     this._overlayLayerIdsBySource = new Map();
+    // Asset URL -> the visibility the user chose in the layer control. It
+    // survives teardown: a basemap or style switch rebuilds every overlay
+    // layer, and each rebuild would otherwise show every asset again.
+    this._overlayVisibility = new Map();
+    // URLs of the assets the active style binds to. It also survives teardown,
+    // so a rebuild picks the same default asset before the style re-binds.
+    this._styledAssetKeys = new Set();
     // `${url}\n${fields}` → loadGeoJsonFromParquet result, for successful and
     // over-cap results (both deterministic per key); errors are never cached
     // so a transient failure can be retried. Lives for the lifetime of this
@@ -456,7 +528,7 @@ export default class StacMapLayer {
     // described (e.g. after switching to a tile asset, or after a retry
     // succeeds). Skipped-by-signature calls above never reach this: their
     // previous successful run's notice still describes the current map.
-    this.options.onVectorNotice?.(null);
+    this._postNotice(null);
 
     this.assets = assets;
     this._removeCogLayers();
@@ -483,11 +555,14 @@ export default class StacMapLayer {
 
     // Teardown cleared `_assetsSig`; only a still-current run that rendered
     // what it attempted re-records it. A failed load (e.g. a transient 503 on
-    // the parquet download) must not cache its signature as success, or an
-    // identical retry would no-op on the guard above forever. Partial success
-    // counts as loaded: a parquet failure doesn't withhold the signature when
-    // a COG overlay still made it onto the map.
-    if (parquetLoaded || this._cogList.some(d => d.visible)) {
+    // the parquet download, or on a COG header read) must not cache its
+    // signature as success, or an identical retry would no-op on the guard
+    // above forever. Where this run drew COGs, they settle it: a parquet
+    // failure alongside them doesn't withhold the signature. `visible` is only
+    // the picker's flag, so `_cogSyncFailed` is what says whether the layers
+    // were built.
+    const cogsAttempted = this._cogList.some(d => d.visible);
+    if (cogsAttempted ? !this._cogSyncFailed : parquetLoaded) {
       this._assetsSig = sig;
     }
 
@@ -629,7 +704,12 @@ export default class StacMapLayer {
     // Now that the fields are known, the keys this run may want are known too.
     // Anything still downloading under a different key is bytes nobody will
     // read — abort those, and only those.
-    const wanted = new Set(sorted.map(a => this._parquetCacheKey(assetHref(a))));
+    // Keyed by the URL each asset would be downloaded from, which is the
+    // resolved one — an asset with nothing fetchable downloads nothing.
+    const wanted = new Set(sorted
+      .map(a => fetchableAssetHref(a))
+      .filter(url => url !== null)
+      .map(url => this._parquetCacheKey(url)));
     this._abortInflightParquet(wanted);
 
     let rendered = 0;
@@ -638,12 +718,15 @@ export default class StacMapLayer {
 
     for (let i = 0; i < sorted.length && rendered === 0; i++) {
       const asset = sorted[i];
-      const url = assetHref(asset);
+      // What the browser can actually download: the asset's own href when it
+      // is http(s), otherwise its https alternate. A Portolan v0.3 catalog may
+      // list an `s3://` store as the href and the readable URL beside it.
+      const url = fetchableAssetHref(asset);
       const sourceId = `stac-parquet-${i}`;
 
       try {
-        if (!isHttpHref(url)) {
-          console.warn('Refusing non-http(s) GeoParquet asset URL', url);
+        if (!url || !isHttpHref(url)) {
+          console.warn('Refusing non-http(s) GeoParquet asset URL', assetHref(asset));
           notice({ reason: VECTOR_NOTICE_ERROR });
           continue;
         }
@@ -725,6 +808,7 @@ export default class StacMapLayer {
         this._overlayAssetMeta.push({
           title: asset.title || asset.getKey?.() || asset.key || `GeoParquet ${i + 1}`,
           sourceId,
+          key: url,
         });
         this._addOverlaySource(sourceId, { type: 'geojson', data: result.featureCollection });
         this._addDefaultVectorLayers(sourceId, [], { useSourceLayer: false });
@@ -741,7 +825,7 @@ export default class StacMapLayer {
     }
 
     if (rendered === 0 && firstNotice && epoch === this._overlayEpoch) {
-      this.options.onVectorNotice?.(firstNotice);
+      this._postNotice(firstNotice);
     }
     return rendered > 0;
   }
@@ -763,6 +847,8 @@ export default class StacMapLayer {
       this._overlayAssetMeta.push({
         title: asset.title || asset.getKey?.() || asset.key || `Tiles ${i + 1}`,
         sourceId,
+        key: url,
+        tile: true,
       });
 
       try {
@@ -772,23 +858,139 @@ export default class StacMapLayer {
         } else if (isXyzVectorAsset(asset)) {
           this._addXyzVectorSource(url, sourceId, asset);
         } else if (isPmtilesAsset(asset)) {
-          const pm = new PMTiles(url, sharedCache);
-          pmtilesProtocol.add(pm);
+          // Try the central tile server first. It serves the same tiles from a
+          // CDN and needs no archive header or directory read, so the happy
+          // path drops two serial round trips to the publisher's origin.
           // eslint-disable-next-line no-await-in-loop -- see above
-          const header = await pm.getHeader();
+          const served = await this._addTileServerSource(url, sourceId, epoch);
           if (epoch !== this._overlayEpoch) {return;}
 
-          if (header.tileType === 1) {
+          if (!served) {
+            if (!this._pmtilesFallbackAllowed()) {
+              this._postNotice({ reason: VECTOR_NOTICE_TILE_SERVER });
+              continue;
+            }
+            const pm = new PMTiles(url, sharedCache);
+            pmtilesProtocol.add(pm);
             // eslint-disable-next-line no-await-in-loop -- see above
-            await this._addVectorPmtiles(pm, url, sourceId, epoch);
-          } else {
-            this._addRasterPmtiles(url, sourceId);
+            const header = await pm.getHeader();
+            if (epoch !== this._overlayEpoch) {return;}
+
+            if (header.tileType === 1) {
+              // eslint-disable-next-line no-await-in-loop -- see above
+              await this._addVectorPmtiles(pm, url, sourceId, epoch);
+            } else {
+              this._addRasterPmtiles(url, sourceId);
+            }
           }
         }
       } catch (err) {
         console.warn('Failed to add tile asset', url, err);
       }
     }
+  }
+
+  // Whether a tile-server miss may fall back to reading the archive directly.
+  // Default true: a fallback is not an error the reader needs to see.
+  _pmtilesFallbackAllowed() {
+    return this.options.tileServerFallbackToPmtiles !== false;
+  }
+
+  // Add a vector source served by the central tile server, for the PMTiles
+  // archive at `href`. Returns true when it added one.
+  //
+  // Returns false, so the caller takes the direct PMTiles path, when the
+  // feature is off, when the service does not hold the archive, when the
+  // TileJSON does not load, or when the TileJSON carries no `vector_layers`.
+  // That last case is also the raster guard: a raster tileset declares no
+  // vector layers, and this stack needs the layer names to build its default
+  // layers.
+  async _addTileServerSource(href, sourceId, epoch) {
+    const baseUrl = this.options.tileServerUrl;
+    if (!baseUrl || !href) {
+      return false;
+    }
+
+    const tilesetId = await resolveTileset(baseUrl, href);
+    if (epoch !== this._overlayEpoch || !tilesetId) {
+      return false;
+    }
+
+    const url = tilejsonUrl(baseUrl, tilesetId);
+    const doc = await loadVectorTilejson(url);
+    if (epoch !== this._overlayEpoch || !doc) {
+      return false;
+    }
+
+    // The document names the archive it came from. A mismatch means the
+    // lookup and the tileset disagree, so leave the tiles alone and read the
+    // archive directly.
+    const declared = doc['portolan:source'];
+    if (typeof declared === 'string' && declared !== href) {
+      console.warn('Tile server tileset reports a different source', url, declared);
+      return false;
+    }
+
+    // Inline the document we already hold instead of handing MapLibre the
+    // TileJSON url. Given a url, MapLibre fetches the same document a second
+    // time, which costs a round trip per layer before the first tile.
+    const spec = { type: 'vector', tiles: doc.tiles };
+    if (typeof doc.minzoom === 'number') {spec.minzoom = doc.minzoom;}
+    if (typeof doc.maxzoom === 'number') {spec.maxzoom = doc.maxzoom;}
+    if (Array.isArray(doc.bounds) && doc.bounds.length === 4) {spec.bounds = doc.bounds;}
+    if (typeof doc.attribution === 'string') {spec.attribution = doc.attribution;}
+
+    this._addOverlaySource(sourceId, spec);
+    this._sourceArchiveHref[sourceId] = href;
+    this._tileServerSourceIds.add(sourceId);
+    // Add the layers before the watcher. The source draws nothing until its
+    // layers land, so that step must not sit behind anything that can throw.
+    this._addDefaultVectorLayers(sourceId, tilejsonLayerNames(doc));
+    this._watchTileServerErrors();
+    return true;
+  }
+
+  // Fall back to the archive when the service resolves an archive but cannot
+  // then serve its tiles. The lookup and the TileJSON come from the CDN's
+  // static documents, and the tiles come from the gateway, so the gateway
+  // alone can fail after this layer commits to the tile-server path. MapLibre
+  // reports that as a source error, which is the only signal of it.
+  //
+  // One listener serves every tile-server source. It records the archive as
+  // unusable and rebuilds. The rebuild resolves no tileset for that archive,
+  // so it reads the archive directly, and it re-applies the active style.
+  _watchTileServerErrors() {
+    // `typeof` rather than truthiness, to match the Zarr zoom listener: a map
+    // object without `on` must not throw here and strand the layers above.
+    if (this._tileServerErrorHandler || typeof this.map?.on !== 'function') {
+      return;
+    }
+    this._tileServerErrorHandler = event => {
+      const sourceId = event && event.sourceId;
+      if (!sourceId || !this._tileServerSourceIds.has(sourceId)) {
+        return;
+      }
+      const href = this._sourceArchiveHref[sourceId];
+      if (!href) {
+        return;
+      }
+      if (!this._pmtilesFallbackAllowed()) {
+        // The reader chose the service alone. Report the failure rather than
+        // leave an empty map, which is what the option documents.
+        this._tileServerSourceIds.delete(sourceId);
+        this._postNotice({ reason: VECTOR_NOTICE_TILE_SERVER });
+        return;
+      }
+      // Drop the source first. Every later tile error for it is the same
+      // fault, and a rebuild for each one would restart the map repeatedly.
+      this._tileServerSourceIds.delete(sourceId);
+      markTileServerUnusable(href);
+      console.warn('Tile server cannot serve tiles, reading the archive', href, event && event.error);
+      this.readdAfterStyleChange().catch(err => {
+        console.warn('Fallback to the archive failed', href, err);
+      });
+    };
+    this.map.on('error', this._tileServerErrorHandler);
   }
 
   async _addTileJsonSource(url, sourceId, epoch) {
@@ -825,6 +1027,7 @@ export default class StacMapLayer {
       type: 'vector',
       url: `pmtiles://${url}`,
     });
+    this._sourceArchiveHref[sourceId] = url;
 
     let layerNames = [];
     try {
@@ -853,6 +1056,54 @@ export default class StacMapLayer {
     const existing = this._overlayLayerIdsBySource.get(sourceId);
     if (existing) {existing.push(layerId);}
     else {this._overlayLayerIdsBySource.set(sourceId, [layerId]);}
+    // Set as the layer lands, so a hidden asset never draws for a frame.
+    if (!this._isOverlayVisible(sourceId)) {
+      this.map.setLayoutProperty(layerId, 'visibility', 'none');
+    }
+  }
+
+  // The user's choice wins. Without one, a tile asset shows only when it is
+  // the default tile asset, and every other overlay shows.
+  _isOverlayVisible(sourceId) {
+    const meta = this._overlayAssetMeta.find(m => m.sourceId === sourceId);
+    if (!meta) {return true;}
+    const chosen = this._overlayVisibility.get(meta.key);
+    if (chosen !== undefined) {return chosen;}
+    return !meta.tile || sourceId === this._defaultTileSourceId();
+  }
+
+  // Several tile assets are usually variants of one layer (one per year, say),
+  // and together they draw over each other. Show one: the first asset the
+  // active style binds to, else the first asset in the list.
+  _defaultTileSourceId() {
+    const tiles = this._overlayAssetMeta.filter(m => m.tile);
+    const styled = tiles.find(m => this._styledAssetKeys.has(m.key));
+    return (styled || tiles[0])?.sourceId;
+  }
+
+  _applyOverlayVisibility() {
+    for (const [sourceId, layerIds] of this._overlayLayerIdsBySource) {
+      const val = this._isOverlayVisible(sourceId) ? 'visible' : 'none';
+      for (const id of layerIds) {
+        if (this.map.getLayer(id)) {this.map.setLayoutProperty(id, 'visibility', val);}
+      }
+    }
+  }
+
+  // Record the choice by asset URL, not source id, so it holds through the
+  // rebuild that a basemap or style switch does. The first toggle also fixes
+  // the state of every other asset. Otherwise a later style switch moves the
+  // default to another asset, and the user sees a layer they did not choose.
+  setOverlayVisible(sourceId, visible) {
+    const meta = this._overlayAssetMeta.find(m => m.sourceId === sourceId);
+    if (!meta) {return;}
+    for (const other of this._overlayAssetMeta) {
+      if (!this._overlayVisibility.has(other.key)) {
+        this._overlayVisibility.set(other.key, this._isOverlayVisible(other.sourceId));
+      }
+    }
+    this._overlayVisibility.set(meta.key, visible);
+    this._applyOverlayVisibility();
   }
 
   _addDefaultVectorLayers(sourceId, layerNames, { useSourceLayer = true } = {}) {
@@ -874,7 +1125,7 @@ export default class StacMapLayer {
       const pointLayerId = `${sourceId}-${sourceLayer}-point`;
       const sourceLayerSpec = useSourceLayer ? { 'source-layer': sourceLayer } : {};
 
-      this.map.addLayer({
+      this._addLayerBelowLabels({
         id: fillLayerId,
         type: 'fill',
         source: sourceId,
@@ -887,7 +1138,7 @@ export default class StacMapLayer {
       });
       this._trackOverlayLayer(sourceId, fillLayerId);
 
-      this.map.addLayer({
+      this._addLayerBelowLabels({
         id: lineLayerId,
         type: 'line',
         source: sourceId,
@@ -900,7 +1151,7 @@ export default class StacMapLayer {
       });
       this._trackOverlayLayer(sourceId, lineLayerId);
 
-      this.map.addLayer({
+      this._addLayerBelowLabels({
         id: pointLayerId,
         type: 'circle',
         source: sourceId,
@@ -923,9 +1174,10 @@ export default class StacMapLayer {
       url: `pmtiles://${url}`,
       tileSize: 256,
     });
+    this._sourceArchiveHref[sourceId] = url;
 
     const layerId = `${sourceId}-raster`;
-    this.map.addLayer({
+    this._addLayerBelowLabels({
       id: layerId,
       type: 'raster',
       source: sourceId,
@@ -942,10 +1194,27 @@ export default class StacMapLayer {
     return all.filter(isCogAsset);
   }
 
+  // Zarr assets of the current item that the browser can read. An `s3://`
+  // store is listed by many catalogs beside its https twin; the browser cannot
+  // read it, so it is left out rather than listed as a layer that fails —
+  // unless the asset names a readable URL in its `alternate`, which is then
+  // the one the store opens at (see makeZarrLayerProps).
+  _collectZarrAssets() {
+    const all = typeof this.stac?.getAssets === 'function'
+      ? this.stac.getAssets()
+      : (this.assets || []);
+    return all.filter(a => {
+      const url = fetchableAssetHref(a);
+      return isZarrAsset(a) && url !== null && isHttpZarrHref(url);
+    });
+  }
+
   async _addCogAssets(assets, epoch) {
     const allCogs = this._collectCogAssets();
     if (allCogs.length === 0) {
-      this._cogList = [];
+      const { descriptors, overflow } = this._buildZarrList(assets);
+      this._cogList = descriptors;
+      this._cogOverflow = overflow;
       await this._syncCogLayers(epoch);
       return;
     }
@@ -956,22 +1225,80 @@ export default class StacMapLayer {
     // display-optimized asset.
     const renders = resolveRenders(this.stac);
     const activeCogs = (assets || []).filter(isCogAsset);
-    const active = activeCogs.length ? activeCogs : [pickDisplayAsset(allCogs)];
-
-    this._cogList = this._buildCogList(allCogs, active, renders);
+    // `portolan:render_order` declares a stack. Its assets lead the list (list
+    // order is draw order) and carry their declared render. Without the field
+    // nothing moves and nothing is preferred.
+    const stack = orderedRenderLayers(this.stac, renders, allCogs);
+    const stacked = new Set(stack.map(l => l.asset));
+    const unselected = stacked.size ? [...stacked] : [pickDisplayAsset(allCogs)];
+    const active = activeCogs.length ? activeCogs : unselected;
+    const rest = allCogs.filter(a => !stacked.has(a));
+    // Undeclared assets keep item order among themselves, except that a mask
+    // draws above a picture: a one-band or classified raster is an overlay, and
+    // a scene listed after it would otherwise cover it.
+    const ordered = [...stacked, ...rest.filter(a => !isOverlayAsset(a)), ...rest.filter(isOverlayAsset)];
+    const preferred = new Map(stack.map(l => [cogKey(l.asset), l]));
+    // Rasters share one deck overlay and one layer picker, whatever format
+    // they arrive in. Zarr layers follow the COGs, so a COG the item ships for
+    // display stays the default view.
+    // The COG list is built first, because the Zarr variables share the
+    // picker's cap with it rather than getting one of their own.
+    const cogList = this._buildCogList(ordered, active, renders, preferred);
+    const { descriptors: zarrDescs, overflow: zarrOverflow } =
+      this._buildZarrList(assets, cogList.length);
+    this._cogList = [...cogList, ...zarrDescs];
+    // _buildCogList records the COGs it had to leave out; the Zarr list adds
+    // the variables it had to leave out to the same count.
+    this._cogOverflow += zarrOverflow;
     await this._syncCogLayers(epoch);
   }
 
-  // Build the capped, ordered list of COG descriptors. Item order is preserved;
-  // active assets are always kept; remaining slots fill with other COGs in order
-  // until COG_LAYER_CAP, dropping trailing ("last") entries. `visible` mirrors
-  // the active set, so re-selecting a single asset solos it.
-  _buildCogList(allCogs, activeAssets, renders) {
+  // Descriptors for the item's Zarr assets: one per variable of each store.
+  // No store is opened here — see zarrDescriptors — so listing twenty-five
+  // variables of a weather archive costs nothing until one is switched on.
+  //
+  // `assets` carries the user's "show on map" selection. A Zarr variable is
+  // visible when its asset was selected, or, with nothing selected, when it is
+  // the variable the asset's render was written for (see defaultVariable).
+  //
+  // The list is capped the way the COG list is — see capZarrList — so the
+  // return carries the descriptors and the count that did not fit.
+  _buildZarrList(assets, listed = 0) {
+    const zarrAssets = this._collectZarrAssets();
+    if (zarrAssets.length === 0) {return { descriptors: [], overflow: 0 };}
+    const renders = resolveRenders(this.stac);
+    const entries = Object.entries(renders).filter(([, r]) => r && typeof r === 'object');
+    const selectedKeys = new Set((assets || []).filter(isZarrAsset).map(a => cogKey(a)));
+    const anySelected = selectedKeys.size > 0;
+
+    const list = [];
+    for (const asset of zarrAssets) {
+      const key = cogKey(asset);
+      const render = entries.find(([, r]) =>
+        Array.isArray(r.assets) && r.assets.includes(key))?.[1] ?? null;
+      for (const descriptor of zarrDescriptors(asset, this.stac, render)) {
+        list.push({
+          ...descriptor,
+          legend: discreteLegend(descriptor.render, []),
+          visible: anySelected
+            ? selectedKeys.has(key) && descriptor.preferred !== false
+            : Boolean(descriptor.preferred ?? true),
+        });
+      }
+    }
+    return capZarrList(list, listed);
+  }
+
+  // Build the capped, ordered list of COG descriptors. List order is preserved
+  // (and is also the draw order, bottom first); active assets are always kept,
+  // even past the cap; remaining slots fill with other COGs in order until
+  // COG_LAYER_CAP, dropping trailing ("last") entries. `visible` mirrors the
+  // active set, so re-selecting a single asset solos it.
+  _buildCogList(allCogs, activeAssets, renders, preferred) {
     const activeKeys = new Set(activeAssets.map(cogKey));
     const kept = [];
     let othersBudget = COG_LAYER_CAP - activeKeys.size;
     for (const asset of allCogs) {
-      if (kept.length >= COG_LAYER_CAP) {break;}
       if (activeKeys.has(cogKey(asset))) {
         kept.push(asset);
       } else if (othersBudget > 0) {
@@ -979,40 +1306,84 @@ export default class StacMapLayer {
         othersBudget--;
       }
     }
+    this._cogOverflow = allCogs.length - kept.length;
     return kept.map(asset => {
       const key = cogKey(asset);
-      const resolved = this._resolveCogRender(asset, renders);
+      const resolved = this._resolveCogRender(asset, renders, preferred.get(key));
       return {
         id: key,
         asset,
         title: resolved.title || asset.title || key,
         render: resolved.render,
+        // Names the colours for the layer picker. Empty for a continuous ramp.
+        legend: discreteLegend(resolved.render, classificationClasses(asset)),
         visible: activeKeys.has(key),
       };
     });
   }
 
   /**
-   * Resolve which render (colormap/rescale) to apply to a display asset. Uses a
-   * render that explicitly targets the asset; otherwise synthesises one from the
-   * item's first render, stretched to the asset's own band statistics so an 8-bit
-   * `visual` asset matches the colours of its full-resolution source.
+   * Resolve which render (colormap/rescale) to apply to a display asset, in
+   * this order:
+   *
+   * 1. The asset's own `classification:classes` colour hints, where every class
+   *    carries one. They colour the pixels and name the classes, so a
+   *    categorical mask draws and legends correctly with no render at all. The
+   *    render chosen below still supplies the title and the nodata sentinels;
+   *    its colormap is ignored, because the class hints are more specific, and
+   *    its `bidx` is ignored because the hints describe band 1.
+   * 2. The chosen render: the one `portolan:render_order` named for this layer
+   *    where the item declared a stack — which settles it even when several
+   *    renders list the asset — otherwise the first render that lists it.
+   * 3. A true-colour render synthesized from the asset's own band statistics,
+   *    where it has three bands' worth — see synthesizeRgbRender.
+   * 4. The item's first render, stretched to the asset's own band statistics so
+   *    an 8-bit derivative matches the colours of its full-resolution source.
+   *    Only for an asset whose metadata describes exactly one band — see
+   *    canInheritRender.
    *
    * "First render" means the first in the render extension's declaration order
    * (`renders` is a JSON object whose key order is preserved through parsing).
    * This is deterministic for a given document; multi-render items where no
    * render targets the display asset fall back to that first declared render.
+   * Steps 3 and 4 are mutually exclusive (three or more bands versus exactly
+   * one), so their order is immaterial.
    */
-  _resolveCogRender(asset, renders) {
+  _resolveCogRender(asset, renders, preferred) {
     const key = cogKey(asset);
-    const entries = Object.entries(renders);
-    const direct = entries.find(([, r]) => (r.assets || []).includes(key));
+    const entries = Object.entries(renders).filter(([, r]) => r && typeof r === 'object');
+    const direct = preferred
+      ? [preferred.id, preferred.render]
+      : entries.find(([, r]) => Array.isArray(r.assets) && r.assets.includes(key));
+
+    const classified = renderFromClassification(asset);
+    if (classified) {
+      const targeting = direct?.[1];
+      // `concat` appends a scalar as-is and flattens an array by one level,
+      // which are the two shapes `nodata` takes. `makeRenderTileLoader` caps,
+      // dedupes, and drops the nulls, so doing any of that again here only
+      // built an uncapped Set out of whatever the catalog sent.
+      const nodata = classified.nodata.concat(targeting?.nodata ?? []);
+      return {
+        asset,
+        render: { ...classified, nodata },
+        title: targeting?.title || asset.title || key,
+      };
+    }
+
     if (direct) {
-      return { id: direct[0], asset, render: direct[1], title: direct[1].title || direct[0] };
+      // A declared render states colour, not coverage. The asset's bands keep
+      // their say about where it holds no data. See withAssetEmptiness.
+      const render = withAssetEmptiness(direct[1], asset);
+      return { asset, render, title: direct[1].title || direct[0] };
+    }
+    const rgb = synthesizeRgbRender(asset);
+    if (rgb) {
+      return { asset, render: rgb, title: asset.title || key };
     }
     const first = entries[0]?.[1];
-    if (first) {
-      const band0 = (asset.bands || [])[0] || {};
+    if (first && canInheritRender(asset)) {
+      const band0 = assetBands(asset)[0] || {};
       const min = band0.statistics?.minimum ?? 0;
       const max = band0.statistics?.maximum ?? 255;
       // Drop both the source render's "empty" sentinel (e.g. 0) and the display
@@ -1026,21 +1397,46 @@ export default class StacMapLayer {
         nodata,
         bidx: [1],
       };
-      return { id: null, asset, render, title: asset.title || key };
+      return { asset, render, title: asset.title || key };
     }
-    return { id: null, asset, render: null, title: asset.title || key };
+    return { asset, render: null, title: asset.title || key };
   }
 
   // Lazily load the deck.gl backend (overlay + COG layer + decoder pool). Split
   // out as an overridable seam so unit tests can inject a test double and
   // exercise the reconciliation below without WebGL.
   async _loadDeckDeps() {
-    const [{ MapboxOverlay }, { COGLayer }, { DecoderPool }] = await Promise.all([
-      import('@deck.gl/mapbox'),
-      import('@developmentseed/deck.gl-geotiff'),
-      import('@developmentseed/geotiff'),
+    const [{ MapboxOverlay }, { COGLayer }, { DecoderPool, GeoTIFF }, { default: proj4 }] =
+      await Promise.all([
+        import('@deck.gl/mapbox'),
+        import('@developmentseed/deck.gl-geotiff'),
+        import('@developmentseed/geotiff'),
+        import('proj4'),
+      ]);
+    // A layer builds its own proj4 transform from the asset's CRS. The alias
+    // has to exist before that, or a geostationary grid fails inside the
+    // layer. vite.config.js dedupes proj4, so this is the layer's instance.
+    registerGeostationary(proj4);
+    // COGLayer reads the EPSG:3857 definition when it opens a COG. See
+    // utils/cogProjection for the grids west of -180 that need this.
+    allowWebMercatorOverflow();
+    return { MapboxOverlay, COGLayer, DecoderPool, GeoTIFF };
+  }
+
+  // The Zarr backend, loaded only when a Zarr layer is actually switched on.
+  // zarrita and the GeoZarr parser are a separate chunk from the COG reader,
+  // so an item with no Zarr asset never downloads them. Split out as an
+  // overridable seam, like _loadDeckDeps.
+  async _loadZarrDeps() {
+    const [{ ZarrLayer }, zarr, { default: proj4 }] = await Promise.all([
+      import('@developmentseed/deck.gl-zarr'),
+      import('zarrita'),
+      import('proj4'),
     ]);
-    return { MapboxOverlay, COGLayer, DecoderPool };
+    // See the note in _loadDeckDeps. ZarrLayer reprojects every chunk, so it
+    // needs the geostationary alias before it reads the store's CRS.
+    registerGeostationary(proj4);
+    return { ZarrLayer, zarr };
   }
 
   // Reconcile the deck.gl overlay with `_cogList`: one COGLayer per visible
@@ -1055,9 +1451,18 @@ export default class StacMapLayer {
   // the current epoch is the correct one by definition. setAssets-driven
   // paths must always pass their captured epoch explicitly.
   async _syncCogLayers(epoch = this._overlayEpoch) {
+    this._cogSyncFailed = false;
     // A deck overlay needs a map that can host a control. Tests exercise the
     // reconciliation by supplying such a map plus an injected `_loadDeckDeps`.
     if (!this.map || typeof this.map.addControl !== 'function') {return;}
+
+    // Opening a COG reads its header over the network, so a sync can be in
+    // flight for seconds. Anything that changes what should be on the map
+    // starts another sync, and this run must then stop: without this, a COG
+    // the user turned off while its header was loading still gets added, and
+    // the picker cannot remove it because it already reads as off.
+    const seq = ++this._cogSyncSeq;
+    const stale = () => epoch !== this._overlayEpoch || seq !== this._cogSyncSeq;
 
     const visible = this._cogList.filter(d => d.visible);
     if (visible.length === 0) {
@@ -1066,27 +1471,100 @@ export default class StacMapLayer {
         this._deckOverlay = null;
       }
       this._cogLayerCache.clear();
+      // Nothing is on the map, so nothing is held back below its zoom either,
+      // and nothing was refused. Switching the layer off has to take either
+      // message down with it, or it stays on screen for a layer that is no
+      // longer there and the next zoom puts it back.
+      this._clearZarrRefusal();
+      this._noticeZarrZoom([]);
       return;
     }
 
     try {
-      const { MapboxOverlay, COGLayer, DecoderPool } = await this._loadDeckDeps();
-      if (epoch !== this._overlayEpoch) {return;}
+      const { MapboxOverlay, COGLayer, DecoderPool, GeoTIFF } = await this._loadDeckDeps();
+      if (stale()) {return;}
 
-      // Drop cached layers no longer listed (e.g. evicted by the cap).
+      // Drop cached props no longer listed (e.g. evicted by the cap).
       const liveIds = new Set(this._cogList.map(d => d.id));
       for (const id of [...this._cogLayerCache.keys()]) {
         if (!liveIds.has(id)) {this._cogLayerCache.delete(id);}
       }
 
-      const layers = visible.map(d => {
-        let layer = this._cogLayerCache.get(d.id);
-        if (!layer) {
-          layer = this._makeCogLayer(d, COGLayer, DecoderPool);
-          this._cogLayerCache.set(d.id, layer);
+      // A fresh COGLayer instance every sync, built from cached props. deck
+      // matches instances by id and carries state across, so an unchanged
+      // props object costs nothing. Reusing an instance is what breaks: deck
+      // finalizes a layer it stops receiving, and refuses that instance if it
+      // comes back ("finalized layer cannot be reused"), which is what a
+      // hide-then-show of one layer did.
+      //
+      // Building props reads the COG header (see _makeCogLayerProps), so the
+      // descriptors are opened in parallel. One COG that fails to open is
+      // dropped on its own and leaves the others on the map.
+      let failed = false;
+      let zarrNotice = null;
+      const built = await Promise.all(visible.map(async d => {
+        // The entry goes in before the await, so a sync that starts while this
+        // open is in flight joins it. Two opens of one COG would read the
+        // header twice and give deck a second `geotiff` object, which makes it
+        // discard the layer's decoded tiles.
+        let pending = this._cogLayerCache.get(d.id);
+        if (!pending) {
+          pending = d.kind === 'zarr'
+            ? this._makeZarrLayerProps(d)
+            : this._makeCogLayerProps(d, DecoderPool, GeoTIFF)
+              .then(props => ({ Layer: COGLayer, props }));
+          this._cogLayerCache.set(d.id, pending);
         }
-        return layer;
-      });
+        try {
+          return { id: d.id, ...await pending };
+        } catch (err) {
+          const label = d.kind === 'zarr' ? 'Zarr' : 'COG';
+          console.warn(`Failed to open ${label} "${d.id}"`, err);
+          // Drop the failed open so an identical retry opens it again. Only
+          // this attempt's own entry: a later sync may have replaced it.
+          if (this._cogLayerCache.get(d.id) === pending) {this._cogLayerCache.delete(d.id);}
+          failed = true;
+          // A Zarr layer that failed to open says why. A refusal carries the
+          // reason it was refused for — the store's chunking, its projection,
+          // its missing spatial metadata — and anything else falls back to the
+          // generic reason, because a layer switched on that draws nothing and
+          // says nothing reads as a bug in the browser.
+          if (d.kind === 'zarr' && !zarrNotice) {
+            zarrNotice = {
+              format: 'zarr',
+              reason: err?.reason ?? ZARR_NOTICE_ERROR,
+              title: d.title,
+              ...err?.detail,
+            };
+          }
+          return null;
+        }
+      }));
+      if (stale()) {return;}
+      this._cogSyncFailed = failed;
+      if (zarrNotice) {
+        // The refusal takes the one notice slot. The held-back list is dropped
+        // with it, because a zoomend that still found the old list there would
+        // replace this refusal with the zoom notice of a layer that is gone.
+        this._zarrHeld = [];
+        this._postNotice(zarrNotice);
+        this._zarrRefusalShown = true;
+      } else {
+        // Nothing was refused this time, so a refusal still on screen is
+        // about a layer that is no longer there — the user switched the
+        // refused variable off, or switched to one that draws.
+        this._clearZarrRefusal();
+        this._noticeZarrZoom(built);
+      }
+
+      const layers = built.filter(Boolean).map(entry => new entry.Layer(entry.props));
+      // Every visible COG failed to open, so there is nothing to draw. Empty
+      // the overlay rather than leave an earlier sync's rasters on the map,
+      // which the picker would no longer list. The next sync rebuilds it.
+      if (layers.length === 0) {
+        this._deckOverlay?.setProps({ layers: [] });
+        return;
+      }
 
       if (this._deckOverlay) {
         this._deckOverlay.setProps({ layers });
@@ -1099,12 +1577,16 @@ export default class StacMapLayer {
     }
   }
 
-  _makeCogLayer(descriptor, COGLayer, DecoderPool) {
+  async _makeCogLayerProps(descriptor, DecoderPool, GeoTIFF) {
     const { asset, render } = descriptor;
     const url = asset.getAbsoluteUrl?.() || asset.href;
     const props = {
       id: `stac-cog-${descriptor.id}`,
-      geotiff: url,
+      // Opened here rather than handed to COGLayer as a URL, so tile reads go
+      // through a source that merges a tile with its adjacent mask tile into
+      // one range request. A URL would have COGLayer open it with the raw HTTP
+      // source, which costs two requests per masked tile. See utils/cogSource.
+      geotiff: await openCog(GeoTIFF, url),
       // Off-main-thread codec decode via a first-party worker pool (see
       // getDecoderPool). The CPU colormap loop in makeRenderTileLoader still runs
       // on the main thread, so it stays bounded there (see renders.js).
@@ -1125,7 +1607,116 @@ export default class StacMapLayer {
       props.getTileData = getTileData;
       props.renderTile = renderTile;
     }
-    return new COGLayer(props);
+    return props;
+  }
+
+  // Open a Zarr descriptor's store and build its layer. Unlike a COG, which
+  // is one picture whose header says how to draw it, a Zarr store has to be
+  // inspected before the browser knows whether it can be drawn at all — see
+  // makeZarrLayerProps, which throws a ZarrUnsuitableError when it cannot.
+  async _makeZarrLayerProps(descriptor) {
+    // The bounding box is read before the await. Loading the Zarr backend is a
+    // chunk download, and the item can be navigated away from while it is in
+    // flight: `this.stac` is then null, and a missing box would widen the zoom
+    // guard from the item's own extent to the whole world. See issue #73.
+    const bbox = this.stac?.getBoundingBox?.();
+    const { ZarrLayer, zarr } = await this._loadZarrDeps();
+    const { props, minZoom, hasOverviews } = await makeZarrLayerProps(descriptor, { zarr, bbox });
+    return { Layer: ZarrLayer, props, minZoom, hasOverviews };
+  }
+
+  // Tell the user why a Zarr layer that loaded fine is drawing nothing.
+  //
+  // A store with no overviews is held back below the zoom where its one level
+  // is affordable (see zarrMinZoom), and deck.gl's answer to a viewport below
+  // a layer's `minZoom` is an empty tile list. That is correct but silent, and
+  // a blank map with a layer switched on reads as a bug.
+  //
+  // The message has to follow the viewport, so the held-back layers are kept
+  // and re-checked on every zoom: the notice clears itself once the user
+  // zooms in far enough for the data to draw.
+  _noticeZarrZoom(built) {
+    this._zarrHeld = built.filter(entry => entry && entry.minZoom > 0);
+    if (this._zarrHeld.length === 0) {
+      // Nothing is held back any more: the held layer was switched off, or the
+      // user switched to a variable that draws at this zoom. Either way a zoom
+      // notice this layer put up is now about nothing, so it comes down here
+      // rather than waiting for a zoom that may never happen.
+      this._clearZarrZoomNotice();
+      return;
+    }
+    if (!this._zarrZoomHandler && typeof this.map?.on === 'function') {
+      this._zarrZoomHandler = () => this._applyZarrZoomNotice();
+      this.map.on('zoomend', this._zarrZoomHandler);
+    }
+    this._applyZarrZoomNotice();
+  }
+
+  // Take down a zoom notice this layer put up, and only that one. The flag is
+  // what says the notice on screen is ours; without it a clear would wipe
+  // whatever another format had put there.
+  _clearZarrZoomNotice() {
+    if (!this._zarrZoomNoticeShown) {return;}
+    this._zarrZoomNoticeShown = false;
+    this._postNotice(null);
+  }
+
+  // Take down a refusal notice this layer put up, and only that one. The flag
+  // is what says the notice on screen is ours; without it a clear would wipe
+  // whatever another format had put there.
+  _clearZarrRefusal() {
+    if (!this._zarrRefusalShown) {return;}
+    this._zarrRefusalShown = false;
+    this._postNotice(null);
+  }
+
+  // Every notice this layer puts on the map goes through here.
+  //
+  // There is one notice slot and three messages competing for it: a GeoParquet
+  // file too large to draw, a Zarr store that was refused, and a Zarr store
+  // held back below its minimum zoom. Only the last of those re-posts on its
+  // own — on every zoomend — so without a record of what is already on screen
+  // it overwrote the other two the moment the user zoomed. See
+  // _applyZarrZoomNotice, which is the one emission that defers.
+  //
+  // Posting also drops both Zarr flags, and the two emissions that own one set
+  // it again straight after. That is what keeps a flag meaning "this message
+  // of mine is the one on screen" rather than "I posted one once": a stale
+  // flag would have a later clear wipe whatever had replaced it.
+  _postNotice(notice) {
+    this._activeNotice = notice ?? null;
+    this._zarrRefusalShown = false;
+    this._zarrZoomNoticeShown = false;
+    this.options.onVectorNotice?.(notice ?? null);
+  }
+
+  _applyZarrZoomNotice() {
+    const zoom = this.map?.getZoom?.();
+    if (typeof zoom !== 'number') {return;}
+    // With nothing held back there is no zoom notice to put up or take down.
+    // Taking the notice down here anyway would wipe another format's notice —
+    // a GeoParquet file too large to draw — on the next zoom the user makes.
+    // _noticeZarrZoom owns the clearing, because it is what knows the held
+    // list just became empty.
+    if (!this._zarrHeld?.length) {return;}
+    const held = this._zarrHeld.find(entry => entry.minZoom > zoom);
+    if (!held) {
+      // Only clear a notice this check is responsible for. Another format's
+      // notice (a GeoParquet file that was too large) must survive a zoom.
+      this._clearZarrZoomNotice();
+      return;
+    }
+    // Another format's message holds the slot. A GeoParquet file too large to
+    // draw is still too large at the next zoom, and this notice re-posts on
+    // every one of them, so it waits rather than replacing it.
+    if (this._activeNotice && this._activeNotice.format !== 'zarr') {return;}
+    this._postNotice({
+      format: 'zarr',
+      reason: ZARR_NOTICE_ZOOM_IN,
+      minZoom: held.minZoom,
+      hasOverviews: held.hasOverviews,
+    });
+    this._zarrZoomNoticeShown = true;
   }
 
   fit(padding = { top: 160, bottom: 50, left: 50, right: 50 }) {
@@ -1175,6 +1766,14 @@ export default class StacMapLayer {
     return [...this.getFootprintLayerIds(), ...this.getChildrenLayerIds(), ...this._overlayLayerIds];
   }
 
+  /**
+   * How many raster layers the layer picker could not list: COG assets, plus
+   * the variables of a Zarr store past the same cap. See COG_LAYER_CAP.
+   */
+  getCogOverflowCount() {
+    return this._cogOverflow;
+  }
+
   getAssetOverlays() {
     const overlays = [];
     for (let i = 0; i < this._overlayAssetMeta.length; i++) {
@@ -1190,6 +1789,7 @@ export default class StacMapLayer {
           id: meta.sourceId,
           title: meta.title,
           type: 'maplibre',
+          asset: true,
           visible: vis !== 'none',
           layerIds,
         });
@@ -1201,6 +1801,7 @@ export default class StacMapLayer {
         title: d.title || d.id,
         type: 'deckgl',
         visible: d.visible,
+        legend: d.legend || [],
       });
     }
     return overlays;
@@ -1235,6 +1836,14 @@ export default class StacMapLayer {
     this._clearLayers();
     this._removeCogLayers();
     this._removeOverlayLayers();
+    if (this._zarrZoomHandler) {
+      try { this.map?.off?.('zoomend', this._zarrZoomHandler); } catch { /* map already gone */ }
+      this._zarrZoomHandler = null;
+    }
+    if (this._tileServerErrorHandler) {
+      try { this.map?.off?.('error', this._tileServerErrorHandler); } catch { /* map already gone */ }
+      this._tileServerErrorHandler = null;
+    }
     // The instance is done for: nothing will read these bytes, so stop paying
     // for them, and release the decoded FeatureCollections.
     this._abortInflightParquet();
@@ -1292,11 +1901,90 @@ export default class StacMapLayer {
     if (!this.sourceIds.includes(id)) {this.sourceIds.push(id);}
   }
 
-  _addLayer(spec) {
+  // Every layer this object owns, by id. Used to tell our own layers apart from
+  // the basemap's when working out where in the stack new layers belong.
+  //
+  // `extra` covers the layer currently being inserted: the callers push into
+  // the tracking arrays only after the add succeeds, so without it the layer
+  // that triggered the reorder would not be counted as ours.
+  _ownLayerIds(extra = null) {
+    const ids = new Set([...this.layerIds, ...this._overlayLayerIds, ...this._glStyleLayerIds]);
+    if (extra) {ids.add(extra);}
+    return ids;
+  }
+
+  // Draw order, cheaply. getLayersOrder avoids serialising the whole style,
+  // which getStyle() would do on every insert.
+  _layerOrder() {
+    return this.map.getLayersOrder();
+  }
+
+  // Data belongs above the basemap's ground and below its labels, so place
+  // names and street names stay legible instead of being drawn over. This only
+  // gets the data close — see _sinkBasemapGeometry for why that is not enough.
+  _labelInsertionPoint(extra = null) {
+    const ours = this._ownLayerIds(extra);
+    for (const id of this._layerOrder()) {
+      if (ours.has(id)) {continue;}
+      if (this.map.getLayer(id)?.type === 'symbol') {return id;}
+    }
+    return undefined;
+  }
+
+  // Anchoring before the first symbol layer is only an approximation of "below
+  // the labels", because a basemap's first symbol layer is rarely the bottom of
+  // its label band. Carto Voyager and Positron — the two basemaps this app ships
+  // first — open their labels with `waterway_label` at index 13 of 93, beneath
+  // every tunnel, road and building layer. Anchoring there alone would bury the
+  // data under 53 of them, `building` and `building-top` included, which is the
+  // complaint this change exists to answer.
+  //
+  // So the anchor only gets the data close, and this pass finishes the job:
+  // every basemap layer still drawn above the data that is not a label sinks
+  // below it. What remains above is exactly the symbol layers, which is the
+  // stack we want — ground, buildings, data, labels — on any basemap, whether
+  // its labels arrive in one band or several.
+  //
+  // Idempotent: it only moves a layer currently drawn after our data, so once
+  // the stack is right this costs a couple of array scans and no moves.
+  _sinkBasemapGeometry(extra = null) {
+    const ours = this._ownLayerIds(extra);
+    if (ours.size === 0) {return;}
+    const order = this._layerOrder();
+    const firstOursAt = order.findIndex(id => ours.has(id));
+    if (firstOursAt === -1) {return;}
+    const firstOurs = order[firstOursAt];
+    for (let i = firstOursAt + 1; i < order.length; i++) {
+      const id = order[i];
+      if (ours.has(id)) {continue;}
+      const layer = this.map.getLayer(id);
+      // Labels stay above the data; everything else sinks below it.
+      if (!layer || layer.type === 'symbol') {continue;}
+      try {
+        this.map.moveLayer(id, firstOurs);
+      }
+      catch (err) {
+        // A basemap we cannot reorder is not worth failing the render over.
+        console.warn(`Failed to move basemap layer "${id}" below the data`, err);
+      }
+    }
+  }
+
+  // Single seam for adding a data layer. Geometry goes below the basemap's
+  // labels so place and street names stay readable over it. A collection's own
+  // symbol layers are the exception: those are the data's labels, and burying
+  // them under the basemap's would defeat the point of a labelled style.
+  _addLayerBelowLabels(spec) {
     if (this.map.getLayer(spec.id)) {
       this.map.removeLayer(spec.id);
     }
-    this.map.addLayer(spec);
+    const beforeId = spec.type === 'symbol' ? undefined : this._labelInsertionPoint(spec.id);
+    this.map.addLayer(spec, beforeId);
+    this._sinkBasemapGeometry(spec.id);
+  }
+
+  _addLayer(spec) {
+    this._addLayerBelowLabels(spec);
     if (!this.layerIds.includes(spec.id)) {this.layerIds.push(spec.id);}
   }
 
@@ -1357,7 +2045,13 @@ export default class StacMapLayer {
       this._deckOverlay = null;
     }
     this._cogList = [];
+    this._cogOverflow = 0;
     this._cogLayerCache.clear();
+    // No Zarr layer is held back any more, and no zoom notice of ours is on
+    // screen. Leaving the flag set would have the next zoomend clear a notice
+    // that by then belongs to another format. See _applyZarrZoomNotice.
+    this._zarrHeld = [];
+    this._zarrZoomNoticeShown = false;
     // Invalidate the setAssets idempotency signature here so every teardown path
     // (setAssets, remove, readdAfterStyleChange) forces the next setAssets to
     // rebuild. A successful setAssets run re-records the signature at its end;
@@ -1383,6 +2077,13 @@ export default class StacMapLayer {
     }
     this._overlaySourceIds = [];
     this._overlayAssetMeta = [];
+    // source id -> the PMTiles archive URL the source stands for. A
+    // tile-server source carries a TileJSON URL, not a `pmtiles://` one, so
+    // the style matcher in applyGlStyle cannot find it by its own URL. This
+    // map keeps the archive URL a collection's style refers to, on both the
+    // tile-server path and the direct PMTiles path.
+    this._sourceArchiveHref = {};
+    this._tileServerSourceIds.clear();
   }
 
   _clearOverlayLayers() {
@@ -1479,7 +2180,12 @@ export default class StacMapLayer {
     const loadedUrlToSourceId = {};
     for (const sourceId of mappableSourceIds) {
       const loaded = this.map.getSource(sourceId);
-      const norm = normalizePmtilesUrl(loaded && loaded.url);
+      // The archive href first. A tile-server source's own url is a TileJSON
+      // document, which no style names; the archive it was built from is what
+      // a collection's style refers to. Falls back to the live source url for
+      // sources added straight from a pmtiles:// archive or a TileJSON asset.
+      const archive = this._sourceArchiveHref[sourceId];
+      const norm = normalizePmtilesUrl(archive || (loaded && loaded.url));
       if (norm) {loadedUrlToSourceId[norm] = sourceId;}
     }
 
@@ -1507,6 +2213,10 @@ export default class StacMapLayer {
       }
     }
 
+    this._styledAssetKeys = new Set(Object.values(sourceMapping)
+      .map(id => this._overlayAssetMeta.find(m => m.sourceId === id)?.key)
+      .filter(Boolean));
+
     const styledSourceIds = new Set();
     for (const layer of glStyle.layers) {
       let layerSpec;
@@ -1522,10 +2232,7 @@ export default class StacMapLayer {
       }
 
       try {
-        if (this.map.getLayer(layerSpec.id)) {
-          this.map.removeLayer(layerSpec.id);
-        }
-        this.map.addLayer(layerSpec);
+        this._addLayerBelowLabels(layerSpec);
       } catch (err) {
         // One unusable layer (a symbol layer when the basemap provides no
         // glyphs, say) must not cost the rest of the style.
@@ -1562,6 +2269,7 @@ export default class StacMapLayer {
       }
     }
 
+    this._applyOverlayVisibility();
     this._activeGlStyle = glStyle;
     this._activeGlStyleBaseUrl = baseUrl;
   }

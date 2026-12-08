@@ -7,7 +7,7 @@ The following ways to set config options are possible:
 
 - Customize the **[config file](../config.js)** (recommended)
 - Load an **external config file** via `SB_CONFIG`
-- Additionally, some options can be [provided through the **root catalog**](https://github.com/radiantearth/stac-browser/blob/main/README.md#customization-through-root-catalog) for consistency across multiple deployments
+- Additionally, some options can be [provided through the **root catalog**](#customization-through-root-catalog) for consistency across multiple deployments
 - Set **environment variables**, all options need a `SB_` prefix.
   So you could for example set the catalog URL via the environment variable `SB_catalogUrl`.
   Vite loads `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local` automatically, so `SB_*` variables can be stored there.
@@ -42,18 +42,20 @@ The override order for the configuration is:
 
 > [!CAUTION]  
 > Appending configuration options as CLI parameters to the CLI command (e.g. `npm run build -- --catalogUrl="https://example.com"`) has been removed in  STAC Browser v5.
-> The reason is that such parameters are [not suppored by Vite](https://github.com/vitejs/vite/issues/7065).
+> The reason is that such parameters are [not supported by Vite](https://github.com/vitejs/vite/issues/7065).
 
 ## Table of Contents <!-- omit in toc -->
 
 - [Basic configuration](#basic-configuration)
   - [catalogUrl](#catalogurl)
+  - [registryUrl](#registryurl)
   - [catalogTitle](#catalogtitle)
   - [catalogTitleAfterImage](#catalogtitleafterimage)
   - [catalogImage](#catalogimage)
   - [footerLinks](#footerlinks)
   - [apiCatalogPriority](#apicatalogpriority)
 - [Deployment](#deployment)
+- [Customization Through Root Catalog](#customization-through-root-catalog)
   - [historyMode](#historymode)
     - [`history`](#history)
     - [`hash`](#hash)
@@ -62,10 +64,12 @@ The override order for the configuration is:
   - [allowExternalAccess](#allowexternalaccess)
   - [allowedDomains](#alloweddomains)
   - [crossOriginMedia](#crossoriginmedia)
+    - [Vector images](#vector-images)
   - [authConfig](#authconfig)
     - [API Keys](#api-keys)
     - [HTTP Basic](#http-basic)
     - [OpenID Connect](#openid-connect)
+    - [What gets authenticated](#what-gets-authenticated)
 - [Internationalization and Localization](#internationalization-and-localization)
   - [locale](#locale)
   - [fallbackLocale](#fallbacklocale)
@@ -75,15 +79,21 @@ The override order for the configuration is:
 - [Mapping](#mapping)
   - [buildTileUrlTemplate](#buildtileurltemplate)
   - [useTileLayerAsFallback](#usetilelayerasfallback)
+  - [tileServerUrl](#tileserverurl)
+  - [tileServerFallbackToPmtiles](#tileserverfallbacktopmtiles)
   - [displayPreview](#displaypreview)
   - [displayOverview](#displayoverview)
+  - [displayPreviewsForChildren](#displaypreviewsforchildren)
   - [displayOverviewsForChildren](#displayoverviewsforchildren)
   - [displayGeoTiffByDefault](#displaygeotiffbydefault)
+  - [maxDisplayPixels](#maxdisplaypixels)
   - [crs](#crs)
   - [getMapSourceOptions](#getmapsourceoptions)
+  - [getStacLayerOptions](#getstaclayeroptions)
 - [User Interface](#user-interface)
   - [enforcedColorMode](#enforcedcolormode)
   - [cardViewMode](#cardviewmode)
+  - [showFavorites](#showfavorites)
   - [showKeywordsInItemCards](#showkeywordsinitemcards)
   - [showKeywordsInCatalogCards](#showkeywordsincatalogcards)
   - [defaultThumbnailSize](#defaultthumbnailsize)
@@ -118,7 +128,17 @@ The URL provided here **must** match exactly with the `href` that is provided as
 
 This is usually a URL provided as string, but in the config file you can also provide a function without parameters that returns the URL, e.g. `() => window.origin.toString().replace(/\/?$/, '/')`.
 
-If `catalogUrl` is empty or set to `null` STAC Browser switches to a mode where it defaults to a screen where you can either insert a catalog URL or select a catalog from [stacindex.org](https://stacindex.org).
+If `catalogUrl` is empty or set to `null` STAC Browser switches to a mode where it defaults to a screen where you can either insert a catalog URL or select one of the catalogs listed by [`registryUrl`](#registryurl).
+
+### registryUrl
+
+The URL of the [Portolan registry](https://github.com/portolan-sdi/portolan-registry) export listing the catalogs to offer on that screen.
+
+The registry publishes its list as a STAC Catalog whose child links are the registered catalogs, each carrying `portolan_registry:*` metadata. Catalogs the registry has marked as removed are left out of the list, as are any whose `href` is not a plain `http`/`https` URL.
+
+The default points at the registry on GitHub, so the start page fetches it at runtime. A deployment that must not reach the public internet should host a copy of the export and point `registryUrl` at that, or set it to `null` to offer no catalogs and only accept a URL typed in by the user.
+
+Entries are summarized by the collection and feature counts from the registry's nightly crawl, since the registry stores no prose about a catalog.
 
 ### catalogTitle
 
@@ -174,6 +194,8 @@ The following options are available:
 - `collections`: Show only collections
 - `childs`: Show only children
 - `null`: Default behavior
+
+This option only applies to catalogs and collections, it never hides items.
 
 ## Deployment
 
@@ -241,6 +263,15 @@ Domain and subdomain patterns ignore schema, userinfo, port, path, query and fra
 ### crossOriginMedia
 
 The value for the [`crossorigin` attribute](https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/crossorigin) that is sent when loading images through the browser. Default to `null`. If you encounter issues with loading images, you may want to try setting this to `anonymous`.
+
+#### Vector images
+
+STAC Browser shows SVG images (`image/svg+xml`), such as icons and thumbnails.
+SVG files can contain scripts, which don't run when the image is shown in STAC Browser, but may run when a user opens the file directly.
+We recommend serving SVG data from a different origin (domain) than STAC Browser.
+Otherwise, serve the SVG files with a [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP) that blocks scripts, e.g. `script-src 'none'`.
+
+If STAC Browser is served with a Content Security Policy, `img-src` must allow `blob:` and `data:`, as images that require authentication headers are shown from such URLs.
 
 ### authConfig
 
@@ -345,6 +376,29 @@ For a given token `123` this results in the following additional HTTP Header:
 
 You can change the default behaviour to send it as a Bearer token by providing `in`, `name` and `format`.
 
+#### What gets authenticated
+
+The credentials (query parameters or HTTP headers) are attached to all requests for URLs that are
+part of the catalog (see [`allowedDomains`](#alloweddomains)), external URLs never receive credentials:
+
+- STAC documents (catalogs, collections, items, API requests)
+- Downloads
+- Thumbnails, icons and logos: As `<img>` elements can't send HTTP headers, images that require
+  header-based credentials are loaded through an authenticated request and shown via an object URL.
+  A failed image request does NOT open the login form; the image falls back to loading without headers.
+- The map (not in Portolan Browser, whose MapLibre map adds no credentials): GeoTIFF/COG, GeoZarr and PMTiles requests, preview images, XYZ/TileJSON/WMS/WMTS tiles,
+  TileJSON manifests, WMTS capabilities requests (incl. basemaps), and vector tile basemaps
+  (via a default ol-mapbox-style `transformRequest`, see [Basemaps](basemaps.md)).
+- External viewer actions (e.g. geojson.io, see `assetActions.config.js`) are hidden when the data
+  requires header-based credentials, as external services can't receive them. With query-based
+  credentials the actions remain available (the credentials are part of the URL that is passed on).
+
+Known limitations:
+
+- Header-based credentials for images and tiles require the server to allow the headers in
+  CORS preflight requests (the Fetch API is stricter than plain `<img>` elements).
+- Cookie-based authentication works independently of all this via [`crossOriginMedia: 'use-credentials'`](#crossoriginmedia).
+
 ## Internationalization and Localization
 
 ### locale
@@ -389,8 +443,8 @@ If you want to avoid this, disable this setting.
 
 ## Mapping
 
-All the mapping-related options are passed through to [ol-stac](https://m-mohr.github.io/ol-stac/).
-More information on these configuration options may be found in the [ol-stac documentation](https://m-mohr.github.io/ol-stac/en/latest/apidoc/module-ol_layer_STAC-STACLayer.html).
+All the mapping-related options are passed through to [ol-stac](https://ol-stac.moregeo.it/).
+More information on these configuration options may be found in the [ol-stac documentation](https://ol-stac.moregeo.it/en/latest/apidoc/module-ol_layer_STAC-STACLayer.html).
 
 ### buildTileUrlTemplate
 
@@ -403,7 +457,7 @@ If the option `useTileLayerAsFallback` is set to `true`, the tile server is only
 
 You can enable this option by providing a function with a single parameter that returns a tile server template url.
 The given function can optionally be async (i.e. return a Promise).
-The parameter passed into the function is an [Asset object](https://m-mohr.github.io/stac-js/latest/#asset) as defined in stac-js.
+The parameter passed into the function is an [Asset object](https://stac-js.moregeo.it/latest/#asset) as defined in stac-js.
 
 **Example**:
 
@@ -451,7 +505,86 @@ To clarify the behavior, please have a look at the following table:
 | true  | null     | client-side | none        |
 | false | null     | none        | none        |
 
+<!-- vale Portolan-Mechanics.Headings = NO -->
+### tileServerUrl
+<!-- vale Portolan-Mechanics.Headings = YES -->
+
+The base URL of a central Portolan tile server. Portolan Browser renders a
+PMTiles collection through this server instead of reading the archive in the
+browser.
+
+The default is `"https://tiles.portolan-sdi.org"`. Set it to `null` to switch
+the feature off. The map then reads every PMTiles archive directly, which is
+the behavior of version 0.2.0 and earlier.
+
+The server serves vector tiles only. A COG, a Zarr store and a GeoParquet file
+still render in the browser, whatever value this option has.
+
+The browser resolves a collection's archive URL to a tileset through the
+server's href index. It reads one shard of that index, at
+`/lookup/{prefix}.json`. The prefix is the first 2 hex characters of the
+SHA-256 digest of the archive URL. A shard is small, so this costs much less
+than the whole index. The browser reads the whole `/lookup.json` document
+instead where it cannot compute the prefix. A page served over plain HTTP is
+such a case, because the Web Crypto digest needs a secure context.
+
+The server serves the catalogs in the Portolan registry. A collection that the
+server does not serve falls back to the archive. See
+[tileServerFallbackToPmtiles](#tileserverfallbacktopmtiles).
+
+The browser does not use this server for a collection that declares its own
+TileJSON asset, or an asset with a `{z}/{x}/{y}` tile template. A publisher's
+own tile endpoint wins.
+
+**Example**, to use a tile server of your own:
+
+```js
+tileServerUrl: "https://tiles.example.com",
+```
+
+The server must serve the same routes as `tiles.portolan-sdi.org`:
+`/lookup.json` with a `by_href` map, `/lookup/{prefix}.json` with a `by_href`
+map for one shard, and `/vector/{tileset}/tilejson.json`. A server without
+the shard route still works, because the browser then reads `/lookup.json`.
+
+<!-- vale Portolan-Mechanics.Headings = NO -->
+### tileServerFallbackToPmtiles
+<!-- vale Portolan-Mechanics.Headings = YES -->
+
+Whether the map reads a PMTiles archive directly when the tile server does not
+serve it. The default is `true`.
+
+The map falls back in these cases:
+
+- The server's lookup has no entry for the archive URL.
+- The lookup or the TileJSON does not load.
+- The TileJSON declares no vector layers, which a raster tileset does.
+- The TileJSON reports a different source archive than the asset.
+- The server resolves the archive but then fails to serve its tiles.
+
+The last case needs a reload of the layer. The browser commits to the server
+before it requests a tile, so only a tile request shows this fault. The
+browser then rebuilds the layer from the archive and applies the style again.
+
+The browser records that archive for the rest of the page's life. It sends
+every later view of the archive to the archive itself, and it does not try the
+server again. A page reload clears the record. The browser applies the record
+to the archive URL, so a second collection that uses the same archive also
+reads the archive directly. This trades a slower path for a predictable one,
+because a server that fails one tile often fails the next.
+
+With this option set to `false` the browser reports a notice for the failure.
+It does not read the archive.
+
+Set this to `false` to render only what the tile server serves. The map then
+reports a notice for a collection that the server does not serve, and draws
+nothing for it. This suits a deployment that must not read from publishers' origins.
+
+This option has no effect when [tileServerUrl](#tileserverurl) is `null`.
+
 ### displayPreview
+
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
 
 If set to `true` (default), displays preview images that a browser can display (e.g. PNG, JPEG) on the map as default visualization, i.e. from assets with any of the roles `thumbnail`, `overview`, or a link with relation type `preview`.
 The previews are often not covering the full extents and as such may be placed incorrectly on the map.
@@ -460,9 +593,19 @@ If both `displayPreview` and `displayOverview` (see below) are enabled, STAC Bro
 
 ### displayOverview
 
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
 If set to `true` (default), allows to display COGs and, if `displayGeoTiffByDefault` is enabled, GeoTiffs on the map as default visualization, usually from an asset with role `overview` or `visual`.
 
+### `displayPreviewsForChildren`
+
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
+Similar to `displayPreview` (see above), but applies only to maps that show multiple STAC entities, such as lists of items for a Collection or Search. Defaults to `true`.
+
 ### displayOverviewsForChildren
+
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
 
 Similar to `displayOverview` (see above), but defaults to `false`.
 Applies only to maps that show multiple STAC entitieies, i.e. lists of items for a Collection or Search.
@@ -471,10 +614,24 @@ Thus, this is disabled by default.
 
 ### displayGeoTiffByDefault
 
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
 If set to `true`, the map also shows non-cloud-optimized GeoTiff files by default. Otherwise (`false`, default), it only shows COGs and you can only enforce showing GeoTiffs to be loaded with the "Show on map" button but they are never loaded automatically.
 Loading non-cloud-optimized GeoTiffs only works reliably for smaller files (< 1MB) with a certain structure. It may also work for larger files, but it depends a lot on the underlying client hardware and software.
 
 Related OpenLayers issue: [openlayers#16961](https://github.com/openlayers/openlayers/issues/16961)
+
+### `maxDisplayPixels`
+
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
+Corresponds to the ol-stac parameter `maxDisplayPixels`.
+
+The maximum number of pixels the coarsest resolution level of a GeoTIFF or Zarr asset may have to be displayed on the map, as displaying the full extent of an asset loads every tile of that level. Files without (sufficient) overviews, such as GeoTIFFs that are not cloud-optimized or single-resolution Zarr stores, can easily exceed this limit.
+
+Larger assets are not shown on the map automatically. When such an asset is selected through the "Show on map" button, STAC Browser asks for confirmation before displaying it.
+
+If set to `null` (default), the ol-stac default (16 megapixels) applies. Set to a higher number to allow larger assets, or to `Infinity` to display assets of any size without confirmation.
 
 ### crs
 
@@ -495,9 +652,17 @@ Example for EPSG:2056:
 
 ### getMapSourceOptions
 
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
 Corresponds to the ol-stac parameter `getSourceOptions`:
 
-> Optional function that can be used to configure the underlying sources. The function can do any additional work and return the completed options or a promise for the same. The function will be called with the current source options and the STAC Asset or Link. This can be useful for adding auth information such as an API token, either via query parameter or HTTP headers. Please be aware that sending HTTP headers may not be supported by all sources.
+> Optional function that can be used to configure the underlying sources. The function can do any additional work and return the completed options or a promise for the same. The function will be called with the current source options and the STAC Asset or Link.
+
+STAC Browser applies the configured query parameters (incl. query-based credentials from
+[`authConfig`](#authconfig)) to the URLs through the ol-stac option `getRequestUrl`, which runs
+before the function provided here, so the options already contain the final URLs. Header-based
+credentials are attached separately through the ol-stac option `getRequestHeaders`.
+This function does not need to handle them.
 
 The function that can be provided for getMapSourceOptions has the following signature:
 
@@ -516,6 +681,45 @@ getSourceOptions: async (type, options) => {
 }
 ```
 
+### `getStacLayerOptions`
+
+> Portolan Browser uses a MapLibre map instead of OpenLayers. This option has no effect in Portolan Browser.
+
+A function that can customize the options of the individual OpenLayers layers that
+[ol-stac](https://ol-stac.moregeo.it/) creates for the assets and links of a STAC object.
+It is passed through to the [`getLayerOptions` option of the ol-stac `STACLayer`](https://ol-stac.moregeo.it/en/latest/apidoc/module-ol_layer_STAC-STACLayer.html)
+and is called right before each individual layer is created:
+
+```js
+getStacLayerOptions(type, options, reference) => options | Promise<options>
+```
+
+- `type` is the [layer type](https://ol-stac.moregeo.it/en/latest/apidoc/module-ol_layer_type.html)
+  that is going to be created (compare with `String(type)`, such as `'WebGLTile'` for GeoTIFF and GeoZarr layers).
+- `options` are the assembled layer options.
+- `reference` is the STAC Asset or Link the layer is created for.
+
+The function can be asynchronous to load a style definition that the STAC metadata references.
+This only delays the creation of the individual layer.
+
+Use this function to customize the map rendering per asset or link.
+One use is a raster [style](https://openlayers.org/en/latest/apidoc/module-ol_layer_WebGLTile.html#~Style)
+that rescales single-band data, which otherwise renders without contrast.
+
+The following code applies a grayscale style to all GeoZarr/GeoTIFF layers
+of a specific collection:
+
+```js
+getStacLayerOptions: (type, options, reference) => {
+  if (String(type) === 'WebGLTile' && reference.getContext()?.collection === 'my-datacubes') {
+    options.style = {
+      color: ['array', ['/', ['band', 1], 4000], ['/', ['band', 1], 4000], ['/', ['band', 1], 4000], 1]
+    };
+  }
+  return options;
+}
+```
+
 ## User Interface
 
 ### enforcedColorMode
@@ -526,7 +730,17 @@ This config option allows to enforce a specific color mode, either `light` (defa
 
 ### cardViewMode
 
-The default view mode for lists of catalogs/collections. Either `"list"` or `"cards"` (default).
+The default view mode for lists of catalogs, collections and items. Either `"list"` or `"cards"` (default).
+
+### `showFavorites`
+
+Enables the favorites functionality if set to `true` (default).
+Users can mark any STAC entity as a favorite and revisit it
+on a separate page, which is available through a button in the header.
+The favorites are only stored locally in the web browser of the user,
+they are not synchronized across devices or browsers.
+Users can export the favorites to a file and import them elsewhere.
+Set this option to `false` to disable the functionality.
 
 ### showKeywordsInItemCards
 
@@ -619,9 +833,11 @@ The following options are supported:
 
 - `false`: The main asset is shown first, alternates are displayed as additional tabs.
 - `true` (default): HTTP(S) assets are preferred. If the main asset uses HTTP(S), it's selected by default. Otherwise, the first HTTP(S) alternative is selected.
-- `"assetKeyName"` (string): Specifies the key of the preferred asset to display by default. For example, `"s3"` would pre-select the asset with key `s3` if it exists as an alternative.
+- `"assetKeyName"` (string): Specifies the key of the preferred asset to display by default. The value `"s3"` pre-selects the asset with key `s3` if it exists as an alternative.
 
-This is useful when you want to automatically display a specific asset variant (e.g., the HTTPS version accessible directly through the browser) instead of the main asset.
+This is useful when you want to automatically display a specific asset variant (such as the HTTPS version accessible directly through the browser) instead of the main asset.
+
+Whichever variant the page shows, the browser reads an asset from a URL it can fetch. The shown asset's href can use a scheme the browser cannot fetch, such as `s3://`. The browser then uses the HTTPS alternate of that asset. The map draws that URL. The download button loads it. The page still displays the href the catalog states. The copy button still copies that href. An asset with no HTTP or HTTPS href and no HTTPS alternate stays off the map.
 
 ### showThumbnailsAsAssets
 
@@ -674,7 +890,7 @@ STAC Browser reads the permitted methods from the `Allow` response header.
 See [ogcapi-features issue 1005](https://github.com/opengeospatial/ogcapi-features/issues/1005) for details.
 You can disable this check by setting this option to `false` and allow any authenticated user to make transactional requests.
 
-For APIs served from a different origin, the server must also expose the `Allow` header to the browser via CORS (i.e. send `Access-Control-Expose-Headers: Allow`), otherwise the browser hides it from STAC Browser and no management actions will be offered.
+For APIs served from a different origin, the server must also expose the `Allow` header to the browser via CORS (it must send `Access-Control-Expose-Headers: Allow`), otherwise the browser hides it from STAC Browser and no management actions will be offered.
 
 Disabling this is usually only reasonable for testing purposes or internal STAC APIs.
 This only works in STAC Browser if the server is also configured this way.
@@ -721,7 +937,7 @@ Example: `{'Authorization': 'Bearer 134567984623223'}` adds a Bearer token to th
 The query parameters given in this option are added to all requests that are sent to the selected STAC catalog or API.
 This is affected by [`allowedDomains`](#alloweddomains).
 
-Example: `{'f': 'json'}` adds a `f` query parameter to the HTTP URL, e.g. `https://example.com?f=json`.
+Example: `{'f': 'json'}` adds a `f` query parameter to the HTTP URL, which gives `https://example.com?f=json`.
 
 #### Example: Update root catalog <!-- omit in toc -->
 
@@ -738,3 +954,25 @@ preprocessSTAC: (stac, state, getters) => {
     return stac;
 }
 ```
+
+## Customization Through Root Catalog
+
+A root catalog can carry some of these options itself, which keeps them consistent across every
+deployment that reads it. Add a `stac_browser` field to the root catalog and set any of the following:
+
+- `apiCatalogPriority`
+- `cardViewMode`
+- `crossOriginMedia`
+- `defaultCollectionSort`
+- `defaultItemSort`
+- `defaultThumbnailSize`
+- `displayGeoTiffByDefault`
+- `preferredAssets`
+- `showThumbnailsAsAssets`
+
+Separately, an `extent` object placed **outside** the `stac_browser` field declares the bounding box and
+temporal extent of the catalog or API, following the
+[Extent Object](https://github.com/radiantearth/stac-spec/blob/master/collection-spec/collection-spec.md#extent-object)
+in the Collection specification. Collection Search and Global Item Search use it to bound their bounding
+box and temporal selections. Where the root catalog cannot be edited, [`preprocessSTAC`](#preprocessstac)
+can add it at runtime.

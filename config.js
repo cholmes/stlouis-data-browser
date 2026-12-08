@@ -2,6 +2,8 @@ export default {
   // The St. Louis open-data mirror on Source Cooperative. Override with
   // SB_catalogUrl to point at a local copy while developing — see AGENTS.md.
   catalogUrl: "https://data.source.coop/tge-labs/st-louis-open-data-mirror/catalog.json",
+  // One catalog, so the Portolan registry picker has nothing to list.
+  registryUrl: null,
   catalogTitle: "St. Louis Data Browser",
   catalogTitleAfterImage: null,
   // StlHeader draws the wordmark itself, so there is no logo to resolve.
@@ -24,13 +26,19 @@ export default {
   displayGeoTiffByDefault: false,
   displayPreview: true,
   displayOverview: true,
+  displayPreviewsForChildren: true,
   displayOverviewsForChildren: false,
+  maxDisplayPixels: null,
   buildTileUrlTemplate: null,
+  tileServerUrl: "https://tiles.portolan-sdi.org",
+  tileServerFallbackToPmtiles: true,
   getMapSourceOptions: null,
+  getStacLayerOptions: null,
   // Overridden at build time by the Pages deploy; "/" keeps dev at the root.
   pathPrefix: "/",
   historyMode: "hash",
   cardViewMode: "cards",
+  showFavorites: true,
   defaultCollectionSort: "title",
   defaultItemSort: null,
   showKeywordsInItemCards: false,

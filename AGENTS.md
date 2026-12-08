@@ -116,6 +116,11 @@ Conflicts will concentrate in the seven files above, which is why they are kept 
 
 `gh` commands default to `origin` (this repo). That is deliberate — do not add a fork relationship.
 
+Portolan-browser is itself a MapLibre fork of stac-browser and keeps some upstream files that
+nothing consumes (OpenLayers-only helpers, fully-skipped e2e specs, `src/theme/map.scss`, unused
+locale keys) purely to avoid modify/delete conflicts on its own syncs. The same logic applies here:
+do not delete them, and do not wire new code to them.
+
 ## Working Rules
 
 Verify before claiming. This is a visual project: a change to the header or a basemap is not done

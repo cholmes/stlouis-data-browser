@@ -61,6 +61,7 @@
         <WidgetHook id="view-catalog-catalogs-start" />
         <Catalogs
           :apiSearch="hasApiCollections" :catalogs="visibleCatalogs" :hasMore="hasMore"
+          showControls
           @load-more="loadMoreCollections" @search="searchCollections"
           :loading="Boolean(loadingCollections) || loadingNextCollectionsPage" :loadingMore="loadingCollections === 'more' || loadingNextCollectionsPage"
         />
@@ -69,8 +70,8 @@
       <b-col class="items-container" v-if="hasItems || hasItemAssets">
         <WidgetHook id="view-catalog-items-start" />
         <Items
-          :stac="data" :items="items" :api="hasApiItems"
-          :showFilters="showFilters" :apiFilters="filters"
+          :stac="data" :items="items" :api="hasApiItems" allowFilter
+          showControls :showFilters="showFilters" :apiFilters="filters"
           :pagination="itemPages" :loading="apiItemsLoading"
           :count="apiItemsNumberMatched"
           @paginate="paginateItems" @filter-items="filterItems"
@@ -417,6 +418,7 @@ export default defineComponent({
 <style lang="scss">
 @import 'bootstrap/scss/mixins';
 @import "../theme/variables.scss";
+@import "../theme/mixins.scss";
 
 #stac-browser .cc {
   .hero-map {
@@ -428,6 +430,13 @@ export default defineComponent({
 
     .maplibregl-ctrl-top-right {
       top: 150px;
+    }
+
+    // The notice sits at the top left of the map, which the site header
+    // covers in the hero layout. Push it down by the same offset, or the
+    // reason a layer does not draw never reaches the screen.
+    .map-textcontrol {
+      top: 160px;
     }
   }
 
@@ -489,28 +498,7 @@ export default defineComponent({
 
   .thumbnail-section {
     .thumbnail-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      cursor: pointer;
-      padding: 0.5rem 0;
-      border-bottom: 1px solid #e8ecef;
-
-      h3 {
-        font-size: 1.1rem;
-        font-weight: 600;
-        color: #4a5c6e;
-      }
-
-      svg {
-        color: #4a5c6e;
-      }
-
-      &:hover {
-        h3, svg {
-          color: #1e3a5f;
-        }
-      }
+      @include section-header;
     }
   }
 

@@ -7,12 +7,241 @@
 
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to Portolan Browser are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Portolan Browser is a fork of [STAC Browser](https://github.com/radiantearth/stac-browser) and versions
+independently of it. Entries above [Upstream STAC Browser History](#upstream-stac-browser-history) belong
+to this fork. The upstream history is kept below for reference, and its version numbers are upstream's.
+Portolan Browser 0.1.0 forked from upstream 5.1.0-dev.
+
 ## [Unreleased][]
+
+### Fixed
+
+- The map opens an asset of type `application/vnd.zarr+icechunk` with the Icechunk reader first.
+  Before, it tried the plain Zarr reader first, and five requests failed before the Icechunk reader opened the store.
+- A GeoParquet file in an NTF (Paris) CRS, such as EPSG:27572, now lands on the map with the NTF to WGS84
+  datum shift. proj4 2.23 applies the shift. Before, features sat about 50 m away from their true position.
+
+### Security
+
+- The lockfile is refreshed. pnpm overrides move fflate, glob and minimatch to patched versions where a parent
+  package pins a vulnerable range. 44 of the 46 open Dependabot alerts close.
+
+## [0.2.0][] - 2026-11-24
+
+Second release of the Portolan fork, and the reference implementation for
+[Portolan 0.3](https://github.com/portolan-sdi/portolan-spec). The release also
+draws Zarr and Icechunk stores client-side and syncs with upstream STAC Browser 5.1.0.
+
+### Added
+
+- An external URL that fails to load now offers a way out. A `source.coop` URL redirects to
+  `data.source.coop`, which serves the data. Otherwise the browser probes `catalog.json` and
+  `collection.json` beside the URL and beside its parent. One hit redirects after a countdown
+  that the user can cancel, and several hits list the choices on the error page
+- A search box on the start page filters the registry list. Every word of the query must appear
+  in the catalog title, its registry id, or its URL. The catalog URL field no longer filters the list
+- A categorical COG takes its colours from the `color_hint` values of its own `classification:classes`,
+  ahead of any colormap in a render, where every class carries a hint. The layer control lists the
+  class names as a legend, whichever rule supplies the colours
+- The `colormap` field of a render accepts the discrete object and interval-list forms the render
+  extension documents, besides the linear stops list read until now
+- `portolan:render_order` names the renders an item opens with, bottom first, so a chip
+  can show its true-colour imagery with a label mask drawn over it. The field is a
+  browser-side hint pending a proposal in portolan-spec (see [docs/layers.md](docs/layers.md))
+- An asset with three or more bands of statistics and no render of its own draws as a
+  true-colour composite stretched to those statistics, instead of near-black through the
+  default GPU path
+- A render whose `bidx` names three bands draws as a true-colour composite, stretching
+  each band by its own `rescale`, instead of ramping the first band through a colormap
+- The layer picker says how many raster assets it could not list, instead of quietly
+  showing a shorter list
+- The data preview of a partitioned collection resolves a glob asset href to the
+  collection's first partition and shows that file, with a note that names the partition.
+  The row counts measure the whole collection, from `table:row_count` or from the
+  item mirror, and fall back to the partition's own count when neither settles the total
+- A Zarr or Icechunk asset draws on the map. The browser reads the chunks from object
+  storage, reprojects them and colours them from the `renders` the catalog declares. No
+  tile server takes part. A Zarr asset becomes one layer per variable, and the browser
+  opens the store only when the user switches a layer on
+- The map refuses a Zarr store that it cannot draw well, and the notice names the
+  property of the store that stopped it. Five guards read the store metadata before the
+  browser fetches a chunk: the chunk amplification, the request and pixel cost of the
+  view, an unsupported codec, a CRS that proj4 cannot build a transform for, and a
+  missing spatial reference. [docs/zarr.md](docs/zarr.md) states the rules for a publisher
+- Support for catalogs published against Portolan spec v0.3.0:
+  - A classification class that sets `nodata: true` draws transparent and stays out of
+    the legend, whatever its name. The name set and the band `nodata` value stay as
+    fallbacks for catalogs that write no flag
+  - An asset whose href uses a scheme the browser cannot fetch, such as `s3://`, renders
+    and downloads through its https `alternate`. The page still displays and copies the
+    href the catalog states. An asset with neither stays off the map
+  - A partitioned collection that declares `partition:glob` with no wildcard asset href
+    previews its first partition. The browser lists the bucket behind the glob: an
+    S3-compatible service from the `custom-s3` storage scheme, Amazon S3, Google Cloud
+    Storage, or Azure Blob Storage with a storage scheme that names the endpoint
+  - Parquet whose geometry column uses the native GEOMETRY or GEOGRAPHY logical type,
+    with no GeoParquet `geo` key, renders as vector data. The CRS comes from the logical
+    type: inline PROJJSON, a `projjson:<key>` reference, or an authority code
+  - A COG with the `overview` role opens by default when no asset has the `visual` role
+
+### Changed
+
+- Synced with upstream STAC Browser 5.1.0 and its later fixes. SVG icons, thumbnails and previews
+  now show, through `stac-js` 0.5.8
+- A COG whose mask tiles sit beside its image tiles now paints in a fraction of the
+  requests. The map opens the COG itself and reads tile data through a source that
+  merges nearby reads into one HTTP range request. One screen of the Fields of the
+  World global beta raster cost 514 range requests and now costs 66, for the same bytes
+- The layer picker lists up to 16 raster assets, up from 8
+
+### Fixed
+
+- A COG whose west edge lies west of -180, such as a 0.5° grid with its origin at -180.3125,
+  draws at its georeferenced position. Before, the whole raster drew shifted and stretched, and
+  the console reported that the mesh refinement did not converge
+- The map skips a Parquet asset whose href is a glob, such as the `./country=*/*.parquet`
+  asset that portolan-cli adds to a partitioned collection. The map downloads one file,
+  and a glob names many, so the asset no longer fails with `fetch head failed 404`
+- A raster layer no longer paints over the map controls: the layer picker, the style
+  picker and the map notices stayed clickable but became invisible behind an enabled COG
+- Band statistics are read from `raster:bands` as well as `bands`, so a raster-extension
+  1.x catalog gets a rescale stretched to its real values instead of a flat block of colour
+- An asset only inherits the item's first render when its band metadata describes a
+  single band, so a multi-band scene no longer draws as a false-colour ramp of its red
+  band
+- The render tile loaders hand deck.gl's decoder worker pool to the tile fetch and stop
+  after a cancelled fetch, so a colormapped or composited COG no longer decodes on the
+  main thread or colours tiles that left the viewport
+- A render whose `bidx` names a band the COG does not have draws nothing, instead of
+  reading the neighbouring pixel's samples as that band
+- Hiding a raster layer and showing it again no longer fails with `deck.gl: assertion
+  failed`. The map hands deck.gl a new layer instance each time instead of the one it
+  had already finalized
+- Without a declared `portolan:render_order`, one-band and classified rasters draw above
+  the pictures on the item, so a label mask turned on is no longer hidden under a scene
+  listed after it
+- Styles declared on an item now render. A partitioned collection publishes one
+  visual derivative and one style per partition, so those styles are assets of
+  the item. The map read styles from a collection only, so an item drew in the
+  default paint color.
+- The legend now reads a ramp that switches on zoom. A style selects between
+  whole ramps with `["step", ["zoom"], ...]`, because a tiled aggregate holds
+  larger counts in its coarse cells than in its fine ones. The legend read the
+  wrapper as a ramp, so it put expression arrays where the colors belong and
+  drew empty swatches. It now reads the ramp that applies at the map zoom, and
+  it follows the map when the zoom changes. It also describes a circle layer,
+  which is what a style draws above the fill layer maximum zoom.
+
+## [0.1.0][] - 2026-08-31
+
+First release of the Portolan fork, and the reference implementation for
+[Portolan 0.1](https://github.com/portolan-sdi/portolan-spec).
+
+### Fork Highlights
+
+These are the differences from upstream STAC Browser, accumulated since the fork.
+
+- Collection MapLibre GL styles carried as `style`-role assets are discovered and applied, with a style
+  picker and legend when a collection ships more than one
+- GeoParquet assets are read in the browser with hyparquet and drawn on the map without a tile server,
+  including reprojection to lon/lat for files in a projected CRS
+- A data preview panel lists GeoParquet rows with a per-column filter
+- COG assets decode client-side through deck.gl-geotiff in a Web Worker, and the STAC `render` extension
+  supplies colormap, rescale, and nodata values as switchable named styles
+- The start page is built from the Portolan registry rather than a list held in this repository
+- MapLibre GL replaces OpenLayers as the mapping library, so publisher styles, PMTiles archives, and
+  deck.gl layers all run on one renderer. Basemaps are MapLibre style documents
+- The map expands in place instead of entering fullscreen
+
+### Detailed Changes
+
+The sections below list every change since upstream 5.0.0. Some arrived through upstream syncs rather
+than fork work.
+
+#### Added
+
+- The catalog list on the start page is pulled from the [Portolan registry](https://github.com/portolan-sdi/portolan-registry), configurable via the new `registryUrl` option
+- Catalogs on the start page show the publisher's logo where the registry has one
+- Search filters are now preserved for collection and item searches
+- Opening a collection from the collection search results carries the search criteria over into its item filters
+- An indicator on the item filter toggle shows when the filters were changed but not applied yet
+- Added basic support for the STAC API extensions Transactions (for Items) and Collection Transactions, including validation
+  - Adds three new config options: `transactions`, `transactionsRequireLogin` and `transactionsRequirePreflight`
+  - Support for external management UIs via `create-form` and `edit-form` links ([RFC 6861](https://www.rfc-editor.org/rfc/rfc6861.html)) in the "Manage" menu
+
+#### Changed
+
+- The catalog list on the start page names the Portolan registry and links to it
+
+#### Removed
+
+- The "Static Catalog" badge on the start page; only API entries carry a badge now
+- The host line under each catalog on the start page, which repeated the same host down the whole list
+
+#### Fixed
+
+- Basemap place and street labels draw above collection data, and basemap buildings draw below it
+- Collapsible section headers follow the theme palette instead of hardcoded colours, so a rebrand reaches them
+- The map style picker lists each style once when a collection declares it both as an asset and in a `portolan:styles` manifest
+- The GeoParquet data preview no longer freezes the tab on a wide table: rendering is paginated within a fixed cell budget and filtering is debounced
+- The Search page restores the previous results when returning to it
+
+## Upstream STAC Browser History
+
+Everything below is the changelog of [STAC Browser](https://github.com/radiantearth/stac-browser), the
+project this fork is based on. These version numbers are upstream's, not Portolan Browser's.
+
+## Upstream Unreleased
+
+### Added
+
+- New config option `displayPreviewsForChildren` controls preview images on maps showing multiple Items
+- SVG icons, thumbnails and previews (`image/svg+xml`) are shown, SVG files are offered for download instead of being opened
+- Item Search: Support for the conformance class that requires the `collections` parameter (`item-search#require-collections`)
+
+### Fixed
+
+- Icons, logos and card thumbnails that fail to load are hidden
+- A page that is still loading no longer replaces the page that was navigated to in the meantime
+- "Search" on external content opens the search of the catalog instead of an error page
+- The catalog keeps its capabilities (e.g. search, sorting, filters) after visiting external content
+- Maps showing multiple Items now send the configured authentication (headers and query parameters) and apply the source/layer customizations and `maxDisplayPixels` for each Item
+- The `crossOriginMedia` option now applies to images on maps
+- The fallback description in the structured data (JSON-LD) shows the catalog title instead of "undefined"
+- Scientific publications without a DOI show "n/a" instead of escaped HTML, and DOI links use HTTPS
+- Typo in the label for processing instructions/code links
+- Catalogs, collections and items of a configured catalog in folders that share their name with a page of STAC Browser
+  (e.g. `validation/` or `external/`) open correctly, their paths start with `/browse/`
+
+## [5.1.0] - 2026-09-07
+
+### Added
+
+- A "Back" button on pages with external content returns to the page in the catalog from which the external content was reached
+- The source popover indicates when the shown data is not part of the configured catalog
+- Widget `ExternalWarning`: Shows an information on the page of a catalog, collection or item that is not part of the configured catalog
+
+### Changed
+
+- Show favorite button in the search cards by default
+- Maps don't trap page scrolling: scroll-wheel zoom and one-finger panning require a click/tap on the map first, indicated by a hint and a highlight
+
+### Fixed
+
+- The Docker entrypoint and Vite config now support both forms of the JSON Schema `type` keyword (a string or an array of strings), fixing a `jq` error when setting `SB_footerLinks` via environment variables
+- Tile URL templates keep their variables intact instead of percent-encoding them
+- `apiCatalogPriority: "childs"` doesn't hide collection items in the sidebar anymore
+- The conformance classes of the configured catalog are no longer applied to external content,
+  e.g. sorting and filtering are no longer offered for (and sent to) external APIs that may not support them
+- The map renders very small footprints instead of staying empty
+- Maps can be panned and zoomed with the keyboard after focusing them
+
+## [5.1.0-rc.1] - 2026-08-15
 
 ### Added
 
@@ -22,10 +251,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added basic support for the STAC API extensions Transactions (for Items) and Collection Transactions, including validation
   - Adds three new config options: `transactions`, `transactionsRequireLogin` and `transactionsRequirePreflight`
   - Support for external management UIs via `create-form` and `edit-form` links ([RFC 6861](https://www.rfc-editor.org/rfc/rfc6861.html)) in the "Manage" menu
+- Completed authentication support for all supported methods, loading the data with the respective credentials:
+  - Thumbnails, icons and logos
+  - Map data
+  - External viewer actions are hidden when the data requires header-based credentials that external services can't receive
+- AVIF support for thumbnails
+- Improved metadata rendering for Zarr, Archive, Vector and more extensions
+- STAC Actions: A new pluggable interface (`StacActionPlugin`) to add action buttons for catalogs, collections and items, configurable via `stacActions.config.js`. Ships with an optional (disabled by default) `StacMap` action to open items in [stac-map](https://developmentseed.org/stac-map/).
+- Favorites: Catalogs, collections and items can be marked as favorites and revisited on a new Favorites page ([#630](https://github.com/radiantearth/stac-browser/issues/630))
+  - Favorites are stored locally in the browser and can be exported and imported as JSON, CSV, or STAC Catalog
+  - Adds a new config option `showFavorites` to disable the functionality
+- Items can be shown in a list view in addition to the card view, with the same view toggle buttons as for catalogs and collections
+- Search Example Code is now also available for curl and Go
+- The map can display more Zarr datasets
+- New config option `getStacLayerOptions` to customize the options of the individual map layers created for STAC assets and links, e.g. to style GeoTIFF/GeoZarr layers
+
+### Changed
+
+- The `cardViewMode` config option now applies to item lists as well
+- Protection against map visualizations that load so much data that they could slow down or freeze the browser:
+  - Datasets without sufficiently small overviews are not shown on the map automatically
+  - Selecting such an asset through "Show on map" asks for confirmation before displaying it
+  - Adds a new config option `maxDisplayPixels` to adjust the limit, which can also be set through the root catalog
+
+### Removed
+
+- `multihashes` dependency not required anymore for checksum migration
+- `pl`, `sentinel`, and `xarray` extensions
 
 ### Fixed
 
 - The Search page restores the previous results when returning to it
+- Temporal extents were incomplete in non-English languages
+- Don't show inline sort and filter options in Collection Search
+- Preserve sort in Collection Search
+- Show error message when search is not actually available although conformance classes are listed
+- The `IN` operator for temporal filters shows a list of datepicker inputs instead of a free-text input
+- Timestamps in `IN` filters are serialized as CQL2 temporal literals instead of plain strings
 
 ## [5.0.0] - 2026-07-31
 
@@ -259,7 +521,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For releases prior to v4.0.0, please refer to the
 [release notes in the GitHub Releases](https://github.com/radiantearth/stac-browser/releases).
 
-[Unreleased]: https://github.com/radiantearth/stac-browser/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/portolan-sdi/portolan-browser/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/portolan-sdi/portolan-browser/releases/tag/v0.2.0
+[0.1.0]: https://github.com/portolan-sdi/portolan-browser/releases/tag/v0.1.0
+[5.1.0]: https://github.com/radiantearth/stac-browser/compare/v5.1.0-rc.1...v5.1.0
+[5.1.0-rc.1]: https://github.com/radiantearth/stac-browser/compare/v5.0.0...v5.1.0-rc.1
 [5.0.0]: https://github.com/radiantearth/stac-browser/compare/v5.0.0-rc.2...v5.0.0
 [5.0.0-rc.2]: https://github.com/radiantearth/stac-browser/compare/v5.0.0-rc.1...v5.0.0-rc.2
 [5.0.0-rc.1]: https://github.com/radiantearth/stac-browser/compare/v5.0.0-beta.1...v5.0.0-rc.1

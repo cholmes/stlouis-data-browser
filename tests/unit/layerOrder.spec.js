@@ -1,168 +1,269 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 
-// MapMixin's module scope constructs a pmtiles Protocol and registers it with
-// maplibre; the same minimal double used by stacMapLayer.spec.js keeps that
-// import side-effect inert.
 vi.mock('pmtiles', () => {
-  class PMTiles {}
+  class PMTiles {
+    constructor(url) { this.url = url; this.source = { getKey: () => url } }
+    async getHeader() { return { tileType: 1 } }
+    async getMetadata() { return {} }
+  }
   class SharedPromiseCache {}
   class Protocol {
-    constructor() {
-      this.tile = () => {}
-    }
+    constructor() { this.tile = () => {} }
     add() {}
   }
   return { PMTiles, SharedPromiseCache, Protocol }
 })
 
-import MapMixin from '../../src/components/maps/MapMixin.js'
+import StacMapLayer from '../../src/components/maps/StacMapLayer.js'
 
-// Regression coverage for the raster-basemap layer ordering bug: switching to
-// the Esri Imagery basemap (a style *object*, unlike the Positron/Dark Matter
-// style URLs) went through MapLibre's diff-based setStyle. The diff patched
-// the style in place, never fired `style.load`, and stripped the
-// imperatively-added data layers — so the imagery rendered with no data on
-// top. The fix forces `diff: false` for object styles, guaranteeing a full
-// style load whose `style.load` event re-adds the data layers above the
-// raster. URL styles keep MapLibre's default — their fetch + diff already
-// ends in a full rebuild that fires `style.load`, and forcing `diff: false`
-// on them would tear the style down for the whole network fetch, a window in
-// which concurrent addLayer calls throw "Style is not done loading".
-//
-// The fake map mirrors the slice of MapLibre behavior the bug hinged on:
-// - setStyle with { diff: false } replaces all layers and fires `style.load`;
-// - setStyle with a URL string full-loads too (these basemaps' diffs bail to
-//   a rebuild), so it also fires `style.load`;
-// - setStyle with an object in diff mode patches in place and does NOT fire
-//   `style.load` — the bug;
-// - addLayer appends, so re-added data layers land above the basemap layers.
-function createFakeMap() {
-  const listeners = new Map()
-  const map = {
-    layers: [],
-    setStyleCalls: [],
-    setStyle(style, options) {
-      map.setStyleCalls.push({ style, options })
-      const incoming = (typeof style === 'object' && style?.layers) ? [...style.layers] : []
-      if (options?.diff === false || typeof style === 'string') {
-        map.layers = incoming
-        // Real MapLibre fires style.load asynchronously, after callers like
-        // switchBasemap have had a chance to register their `once` listener —
-        // a microtask reproduces that ordering.
-        queueMicrotask(() => {
-          const fire = listeners.get('style.load') || []
-          listeners.set('style.load', [])
-          for (const cb of fire) {cb()}
-        })
-      } else {
-        // Object-style diff path: patch in place, no style.load. The diff
-        // drops layers the new style doesn't declare — all the data layers.
-        map.layers = incoming
-      }
-    },
-    once(event, cb) {
-      if (!listeners.has(event)) {listeners.set(event, [])}
-      listeners.get(event).push(cb)
-    },
-    addLayer(spec) {
-      map.layers.push(spec)
-    },
-    getLayer(id) {
-      return map.layers.find(l => l.id === id)
-    },
-    getStyle() {
-      return { layers: [...map.layers] }
-    },
+// A fake map that models draw order, which the shared fake in
+// stacMapLayer.spec.js deliberately does not. Order is the whole subject here:
+// data must land above the basemap's ground and below its labels.
+function createOrderedMap(basemapLayers) {
+  const layers = new Map()
+  const order = []
+  for (const l of basemapLayers) {
+    layers.set(l.id, l)
+    order.push(l.id)
   }
-  return map
+  return {
+    order,
+    addSource() {},
+    getSource() { return undefined },
+    removeSource() {},
+    getLayersOrder() { return [...order] },
+    addLayer(spec, beforeId) {
+      if (layers.has(spec.id)) { throw new Error(`Layer "${spec.id}" already exists.`) }
+      layers.set(spec.id, spec)
+      const at = beforeId ? order.indexOf(beforeId) : -1
+      if (at === -1) { order.push(spec.id) }
+      else { order.splice(at, 0, spec.id) }
+    },
+    moveLayer(id, beforeId) {
+      const from = order.indexOf(id)
+      if (from === -1) { throw new Error(`no layer ${id}`) }
+      order.splice(from, 1)
+      const at = beforeId ? order.indexOf(beforeId) : -1
+      if (at === -1) { order.push(id) }
+      else { order.splice(at, 0, id) }
+    },
+    getLayer(id) { return layers.get(id) },
+    removeLayer(id) {
+      layers.delete(id)
+      const at = order.indexOf(id)
+      if (at !== -1) { order.splice(at, 1) }
+    },
+    getStyle() { return { layers: order.map(id => layers.get(id)) } },
+    getLayoutProperty() { return undefined },
+    setLayoutProperty() {},
+  }
 }
 
-// Instantiate the mixin's methods/data without mounting a component.
-function createHost(map, basemaps, onBasemapChanged) {
-  const host = Object.create(MapMixin.methods)
-  Object.assign(host, MapMixin.data())
-  host.map = map
-  host.basemaps = basemaps
-  if (onBasemapChanged) {host.onBasemapChanged = onBasemapChanged}
-  return host
+// Mirrors the shape of tiles.trimet.org's TriMet 3D style: road labels, then
+// the 3D buildings, then the place labels. The buildings sitting between the
+// two label groups is exactly what makes a naive "insert before the first
+// symbol layer" wrong.
+function trimetLikeBasemap() {
+  return createOrderedMap([
+    { id: 'background', type: 'background' },
+    { id: 'water', type: 'fill' },
+    { id: 'road_major', type: 'line' },
+    { id: 'road_major_label', type: 'symbol' },
+    { id: 'building-3d', type: 'fill-extrusion' },
+    { id: 'place_label_city', type: 'symbol' },
+  ])
 }
 
-const BASEMAPS = [
-  { url: 'https://example.com/positron/style.json', title: 'Light' },
-  {
-    title: 'Imagery (Esri)',
-    raster: true,
-    attribution: 'Esri',
-    tiles: ['https://example.com/imagery/{z}/{y}/{x}'],
-  },
-]
+// The shape of the basemaps this app actually ships. Carto Voyager and Positron
+// open their label band with `waterway_label` at index 13 of 93, well beneath
+// the tunnels, roads and buildings that follow it. Anchoring at the first
+// symbol layer and stopping there drops the data under 53 of those, `building`
+// and `building-top` among them — the very thing #32 reports. Abridged from
+// https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json, keeping the
+// order and the layer types.
+function cartoLikeBasemap() {
+  return createOrderedMap([
+    { id: 'background', type: 'background' },
+    { id: 'landcover', type: 'fill' },
+    { id: 'water', type: 'fill' },
+    { id: 'aeroway-runway', type: 'line' },
+    { id: 'waterway_label', type: 'symbol' },
+    { id: 'tunnel_service_case', type: 'line' },
+    { id: 'road_minor_case', type: 'line' },
+    { id: 'road_mot_fill', type: 'line' },
+    { id: 'building', type: 'fill' },
+    { id: 'building-top', type: 'fill' },
+    { id: 'roadname_major', type: 'symbol' },
+    { id: 'place_label_city', type: 'symbol' },
+    { id: 'housenumber', type: 'symbol' },
+  ])
+}
 
-describe('basemap switch layer ordering', () => {
-  let map
+describe('data layer ordering', () => {
+  let map, layer
 
   beforeEach(() => {
-    map = createFakeMap()
+    map = trimetLikeBasemap()
+    layer = new StacMapLayer(map)
   })
 
-  it('forces a full (non-diff) style load when switching to the raster style object', async () => {
-    const host = createHost(map, BASEMAPS)
-    await host.switchBasemap(1)
-    expect(map.setStyleCalls).toHaveLength(1)
-    expect(map.setStyleCalls[0].options).toEqual({ diff: false })
+  it('puts geometry below every basemap label', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order.indexOf('routes')).toBeLessThan(map.order.indexOf('road_major_label'))
+    expect(map.order.indexOf('routes')).toBeLessThan(map.order.indexOf('place_label_city'))
   })
 
-  it('keeps diffing enabled for URL styles so the old style survives the fetch', async () => {
-    // diff: false on a URL would tear the style down for the whole network
-    // fetch; MapLibre already ends URL swaps in a full rebuild.
-    const host = createHost(map, BASEMAPS)
-    host.activeBasemapIndex = 1
-    await host.switchBasemap(0)
-    expect(map.setStyleCalls).toHaveLength(1)
-    expect(map.setStyleCalls[0].style).toBe(BASEMAPS[0].url)
-    expect(map.setStyleCalls[0].options).toEqual({ diff: true })
+  it('keeps geometry above the basemap ground', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order.indexOf('routes')).toBeGreaterThan(map.order.indexOf('water'))
+    expect(map.order.indexOf('routes')).toBeGreaterThan(map.order.indexOf('road_major'))
   })
 
-  it('re-adds data layers above the raster basemap layer', async () => {
-    const host = createHost(map, BASEMAPS, () => {
-      // Stands in for StacMapLayer.readdAfterStyleChange(): re-add the
-      // collection's layers after the basemap style settles.
-      map.addLayer({ id: 'stl-data-fill', type: 'fill' })
-      map.addLayer({ id: 'stl-data-point', type: 'circle' })
-    })
-
-    await host.switchBasemap(1)
-
-    const ids = map.layers.map(l => l.id)
-    const rasterIdx = ids.indexOf('raster-basemap-layer')
-    expect(rasterIdx).toBeGreaterThanOrEqual(0)
-    expect(ids.indexOf('stl-data-fill')).toBeGreaterThan(rasterIdx)
-    expect(ids.indexOf('stl-data-point')).toBeGreaterThan(rasterIdx)
+  it('sinks 3D buildings below the data so they cannot hide it', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order.indexOf('building-3d')).toBeLessThan(map.order.indexOf('routes'))
   })
 
-  it('re-adds data layers after switching from raster back to a vector basemap', async () => {
-    let readds = 0
-    const host = createHost(map, BASEMAPS, () => {
-      readds++
-      map.addLayer({ id: 'stl-data-point', type: 'circle' })
-    })
-
-    await host.switchBasemap(1)
-    await host.switchBasemap(0)
-
-    expect(readds).toBe(2)
-    expect(map.getLayer('stl-data-point')).toBeTruthy()
-    // Object style forced full load; URL style left on the default diff path.
-    expect(map.setStyleCalls.map(c => c.options)).toEqual([{ diff: false }, { diff: true }])
+  it('produces the full ground, buildings, data, labels stack', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order).toEqual([
+      'background',
+      'water',
+      'road_major',
+      'building-3d',
+      'routes',
+      'road_major_label',
+      'place_label_city',
+    ])
   })
 
-  it('initial basemap load also bypasses style diffing', async () => {
-    const host = createHost(map, BASEMAPS, () => {
-      map.addLayer({ id: 'stl-data-point', type: 'circle' })
-    })
-    host._loadBasemapAsync(BASEMAPS[1])
-    await Promise.resolve() // let the fake's deferred style.load fire
-    expect(map.setStyleCalls[0].options).toEqual({ diff: false })
-    const ids = map.layers.map(l => l.id)
-    expect(ids.indexOf('stl-data-point')).toBeGreaterThan(ids.indexOf('raster-basemap-layer'))
+  it("keeps the data's own labels on top, above the basemap's", () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    layer._addLayerBelowLabels({ id: 'route-labels', type: 'symbol', source: 's' })
+    expect(map.order.indexOf('route-labels')).toBeGreaterThan(map.order.indexOf('place_label_city'))
+    expect(map.order.indexOf('route-labels')).toBeGreaterThan(map.order.indexOf('routes'))
+  })
+
+  // readdAfterStyleChange() tears the data layers down and rebuilds them against
+  // a brand-new basemap stack, so an order established once at load is gone the
+  // first time someone switches basemap. The replacement basemap here puts its
+  // labels and extrusion at different depths on purpose.
+  it('re-establishes the order against a different basemap after a switch', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    layer._addLayerBelowLabels({ id: 'route-names', type: 'symbol', source: 's' })
+
+    // Switch basemap: a fresh style, and the data layers are gone with it.
+    const switched = createOrderedMap([
+      { id: 'bg2', type: 'background' },
+      { id: 'landuse', type: 'fill' },
+      { id: 'buildings2', type: 'fill-extrusion' },
+      { id: 'water_label', type: 'symbol' },
+      { id: 'poi_label', type: 'symbol' },
+    ])
+    layer.map = switched
+
+    // What readdAfterStyleChange() does: add the same specs again.
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    layer._addLayerBelowLabels({ id: 'route-names', type: 'symbol', source: 's' })
+
+    const at = id => switched.order.indexOf(id)
+    expect(at('routes')).toBeGreaterThan(at('landuse'))
+    expect(at('routes')).toBeLessThan(at('water_label'))
+    expect(at('routes')).toBeLessThan(at('poi_label'))
+    // Buildings sink below the data on the new basemap too.
+    expect(at('buildings2')).toBeLessThan(at('routes'))
+    // The data's own labels stay on top of everything.
+    expect(at('route-names')).toBeGreaterThan(at('poi_label'))
+  })
+
+  it('stays stable when the same layer set is re-added', () => {
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    const first = [...map.order]
+    map.removeLayer('routes')
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order).toEqual(first)
+  })
+
+  it('anchors to the basemap, never to a layer it already added', () => {
+    layer._addLayerBelowLabels({ id: 'a', type: 'line', source: 's' })
+    layer.layerIds.push('a')
+    layer._addLayerBelowLabels({ id: 'b', type: 'line', source: 's' })
+    // Both sit in the data band, in insertion order, still under the labels.
+    expect(map.order.indexOf('a')).toBeLessThan(map.order.indexOf('b'))
+    expect(map.order.indexOf('b')).toBeLessThan(map.order.indexOf('road_major_label'))
+  })
+
+  it('appends when the basemap has no labels at all', () => {
+    map = createOrderedMap([
+      { id: 'background', type: 'background' },
+      { id: 'satellite', type: 'raster' },
+    ])
+    layer = new StacMapLayer(map)
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order).toEqual(['background', 'satellite', 'routes'])
+  })
+
+  it('leaves a basemap with no extrusions untouched', () => {
+    map = createOrderedMap([
+      { id: 'background', type: 'background' },
+      { id: 'place_label_city', type: 'symbol' },
+    ])
+    layer = new StacMapLayer(map)
+    layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })
+    expect(map.order).toEqual(['background', 'routes', 'place_label_city'])
+  })
+
+  it('survives a basemap that refuses to reorder', () => {
+    map.moveLayer = () => { throw new Error('immutable style') }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(() => layer._addLayerBelowLabels({ id: 'routes', type: 'line', source: 's' })).not.toThrow()
+    expect(map.order).toContain('routes')
+    warn.mockRestore()
+  })
+})
+
+// The regression that shipped basemaps expose and a hand-written six-layer
+// fixture does not: the first symbol layer is not the bottom of the label band.
+describe('data layer ordering on a shipped basemap', () => {
+  let map, layer
+
+  beforeEach(() => {
+    map = cartoLikeBasemap()
+    layer = new StacMapLayer(map)
+  })
+
+  it('draws no basemap geometry over the data', () => {
+    layer._addLayer({ id: 'parcels', type: 'fill', source: 's' })
+    const at = id => map.order.indexOf(id)
+    const above = map.order
+      .slice(at('parcels') + 1)
+      .filter(id => map.getLayer(id).type !== 'symbol')
+    expect(above).toEqual([])
+  })
+
+  it('keeps the buildings that #32 reports below the data', () => {
+    layer._addLayer({ id: 'parcels', type: 'fill', source: 's' })
+    const at = id => map.order.indexOf(id)
+    expect(at('building')).toBeLessThan(at('parcels'))
+    expect(at('building-top')).toBeLessThan(at('parcels'))
+    expect(at('road_mot_fill')).toBeLessThan(at('parcels'))
+  })
+
+  it('keeps every basemap label above the data, not just the late ones', () => {
+    layer._addLayer({ id: 'parcels', type: 'fill', source: 's' })
+    const at = id => map.order.indexOf(id)
+    for (const label of ['waterway_label', 'roadname_major', 'place_label_city', 'housenumber']) {
+      expect(at(label)).toBeGreaterThan(at('parcels'))
+    }
+  })
+
+  it('leaves the basemap ground in its authored order', () => {
+    layer._addLayer({ id: 'parcels', type: 'fill', source: 's' })
+    const ground = map.order.filter(id => map.getLayer(id).type !== 'symbol' && id !== 'parcels')
+    expect(ground).toEqual([
+      'background', 'landcover', 'water', 'aeroway-runway',
+      'tunnel_service_case', 'road_minor_case', 'road_mot_fill',
+      'building', 'building-top',
+    ])
   })
 })

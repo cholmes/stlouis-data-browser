@@ -22,7 +22,7 @@
       <b-row class="page" v-if="!loading && !isHome">
         <b-col md="12">
           <div class="title">
-            <img v-if="icon && !isRoot" :src="icon.getAbsoluteUrl()" :alt="icon.title" :title="icon.title" class="icon">
+            <AuthImage v-if="icon && !isRoot" :src="icon.getAbsoluteUrl()" :alt="icon.title" :title="icon.title" class="icon" />
             <!-- St. Louis fork: topic catalog pages carry their topic glyph
                  next to the title; see utils/stlHome.js. -->
             <!-- eslint-disable-next-line vue/no-v-html -- icon markup is a hardcoded constant, see utils/stlHome.js -->
@@ -31,7 +31,7 @@
           </div>
           <nav class="actions navigation">
             <b-button-group>
-              <b-button v-if="back" :to="selfBrowserLink" :title="$t('goBack.description', {type})" variant="outline-primary" size="sm">
+              <b-button v-if="backLink" :to="backLink" :title="backTitle" variant="outline-primary" size="sm">
                 <b-icon-arrow-left /><span class="button-label">{{ $t('goBack.label') }}</span>
               </b-button>
               <b-button v-if="collectionLink" :to="toBrowserPath(collectionLink)" :title="collectionLinkTitle" variant="outline-primary" size="sm">
@@ -42,7 +42,7 @@
               </b-button>
             </b-button-group>
           </nav>
-          <StacSource class="actions" :title="title" />
+          <StacSource v-if="!isFavoritesPage" class="actions" :title="title" />
         </b-col>
       </b-row>
     </header>
@@ -62,7 +62,9 @@
       </small>
       <i18n-t tag="small" keypath="poweredBy" class="poweredby text-body-secondary" scope="global">
         <template #link>
-          <a href="https://github.com/radiantearth/stac-browser" target="_blank" rel="noopener noreferrer">STAC Browser</a> {{ browserVersion }}
+          <a href="https://github.com/portolan-sdi/portolan-browser" target="_blank" rel="noopener noreferrer">Portolan Browser</a> {{ browserVersion }},
+          {{ $t('builtOn', 'built on') }}
+          <a href="https://github.com/radiantearth/stac-browser" target="_blank" rel="noopener noreferrer">STAC Browser</a>
         </template>
       </i18n-t>
     </footer>
@@ -124,6 +126,7 @@ for(let key in CONFIG) {
 export default defineComponent({
   name: 'StacBrowser',
   components: {
+    AuthImage: defineAsyncComponent(() => import('./components/AuthImage.vue')),
     Authentication,
     // BIconLock/BIconUnlock are not registered: authIcon() returns the imported
     // component object itself, which <component :is> renders without a lookup.
@@ -151,8 +154,11 @@ export default defineComponent({
     };
   },
   computed: {
-    ...mapState(['allowSelectCatalog', 'browserReady', 'conformsTo', 'data', 'dataLanguage', 'downloads', 'globalError', 'loading', 'stateQueryParameters', 'url']),
+    ...mapState(['allowSelectCatalog', 'browserReady', 'data', 'dataLanguage', 'downloads', 'globalError', 'loading', 'stateQueryParameters', 'url']),
     ...mapState({
+      allowExternalAccessFromVueX: 'allowExternalAccess',
+      // showFavorites is not mapped: StlHeader replaces the site row that
+      // carried upstream's favorites button, so there is no favorites UI here.
       footerLinksFromVueX: 'footerLinks',
       localeFromVueX: 'locale',
       fallbackLocaleFromVueX: 'fallbackLocale',
@@ -162,7 +168,7 @@ export default defineComponent({
       enforcedColorModeFromVueX: 'enforcedColorMode',
       colorModeFromVueX: 'colorMode'
     }),
-    ...mapGetters(['canSearch', 'collectionLink', 'fromBrowserPath', 'isExternalUrl', 'isRoot', 'parentLink', 'root', 'searchBrowserLink', 'supportsConformance', 'title', 'toBrowserPath']),
+    ...mapGetters(['canSearch', 'collectionLink', 'fromBrowserPath', 'getConformanceClasses', 'isExternalUrl', 'isRoot', 'parentLink', 'root', 'searchBrowserLink', 'supportsConformance', 'title', 'toBrowserPath']),
     ...mapGetters('auth', { authMethod: 'method' }),
     ...mapGetters('auth', ['canAuthenticate', 'isLoggedIn', 'showLogin']),
     browserVersion() {
@@ -181,6 +187,9 @@ export default defineComponent({
       // normal page strip so the "Error" title has somewhere to live.
       return Boolean(this.isRoot && this.data && this.data.isCatalogLike);
     },
+    isFavoritesPage() {
+      return this.$route.name === 'favorites';
+    },
     isServerSelector() {
       return this.$route.name === 'select';
     },
@@ -195,13 +204,40 @@ export default defineComponent({
     },
     isApi() {
       // todo: This gives false results for a statically hosted OGC API - Records, which may include conformance classes
-      return Array.isArray(this.conformsTo) && this.conformsTo.length > 0;
+      return this.getConformanceClasses().length > 0;
     },
     serviceType() {
       return this.isApi ? this.$t('index.api') : this.$t('index.catalog');
     },
     back() {
       return this.$route.name === 'validation' || Boolean(this.$route.name?.startsWith('management'));
+    },
+    backLink() {
+      if (this.back) {
+        return this.selfBrowserLink;
+      }
+      return this.refererLink;
+    },
+    backTitle() {
+      if (this.back) {
+        return this.$t('goBack.description', {type: this.type});
+      }
+      return this.$t('goBack.refererDescription');
+    },
+    // Set by the router guard in created() when navigating to external content
+    refererLink() {
+      const referer = this.$route.query['.referer'];
+      if (!hasText(referer) || !referer.startsWith('/')) {
+        return null;
+      }
+      const url = URL.parse(referer, window.location.href);
+      if (!url || url.origin !== window.location.origin) {
+        return null;
+      }
+      if (!this.allowExternalAccessFromVueX && Utils.isExternalBrowserPath(referer)) {
+        return null;
+      }
+      return referer;
     },
     selfBrowserLink() {
       return this.toBrowserPath(this.url);
@@ -278,7 +314,7 @@ export default defineComponent({
             }
             this.$store.commit('state', state);
           }
-          else if (this.supportsConformance(API_LANGUAGE_CONFORMANCE)) {
+          else if (this.supportsConformance(API_LANGUAGE_CONFORMANCE, this.data)) {
             // this.url gets reset with resetCatalog so store the url for use in load
             const url = this.url;
             // Todo: Resetting the catalogs is not ideal. 
@@ -320,6 +356,7 @@ export default defineComponent({
         'defaultItemSort',
         'defaultThumbnailSize',
         'displayGeoTiffByDefault',
+        'maxDisplayPixels',
         'preferredAssets',
         'showThumbnailsAsAssets'
       ];
@@ -388,6 +425,29 @@ export default defineComponent({
     await this.$router.isReady();
     await this.detectLocale();
     await this.parseQuery(this.$route);
+
+    // Attach a referer to pages with external content so that users can return to the
+    // page in the catalog from which they reached the external content, even after a
+    // page refresh or through a shared link (shown as "Back" button, see refererLink).
+    this.$router.beforeEach((to, from) => {
+      if (this.allowSelectCatalog || !this.allowExternalAccessFromVueX) {
+        return;
+      }
+      if (hasText(to.query['.referer']) || !Utils.isExternalBrowserPath(to.path)) {
+        return;
+      }
+      let referer;
+      if (hasText(from.query['.referer'])) {
+        // Keep the original referer while browsing external content
+        referer = from.query['.referer'];
+      }
+      else if (['browse', 'search'].includes(from.name) && !Utils.isExternalBrowserPath(from.path)) {
+        referer = from.fullPath;
+      }
+      if (referer) {
+        return { path: to.path, query: Object.assign({}, to.query, { '.referer': referer }), hash: to.hash };
+      }
+    });
 
     this.$router.afterEach((to, from, failure) => {
       // Aborted and cancelled navigations don't change the page,

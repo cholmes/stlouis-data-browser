@@ -49,10 +49,11 @@ import LinkActions from '../../linkActions.config';
 import AuthUtils from './auth/utils';
 import { Asset } from 'stac-js';
 import { browserProtocols } from 'stac-js/src/http';
-import { imageMediaTypes, geojsonMediaType, wozMediaTypes, zarrMediaTypes } from 'stac-js/src/mediatypes';
+import { svgMediaType, zarrMediaTypes } from 'stac-js/src/mediatypes';
+import { isMapRenderableAsset } from '../utils/mapAssets.js';
+import { fetchableAssetHref } from '../utils/fetchableHref.js';
 
 const disableDownloadTypes = [...zarrMediaTypes];
-const mapTypes = imageMediaTypes.concat([geojsonMediaType]).concat(wozMediaTypes);
 
 let i = 0;
 
@@ -100,10 +101,12 @@ export default {
   },
   computed: {
     ...mapState(['downloads', 'requestHeaders', 'buildTileUrlTemplate', 'useTileLayerAsFallback']),
-    ...mapGetters(['getRequestUrl']),
+    ...mapGetters(['getRequestUrl', 'isExternalUrl']),
     ...mapGetters('auth', ['isLoggedIn']),
     loading() {
-      return Boolean(this.downloads[this.href]);
+      // The store keys a download by the URL it fetches, which is the resolved
+      // one — the same as `href` for an asset the browser can fetch directly.
+      return Boolean(this.downloads[this.fetchableHref]);
     },
     requiresAuth() {
       return !this.isLoggedIn && this.auth.length > 0;
@@ -116,7 +119,18 @@ export default {
         return 'client';
       }
     },
+    // External services can't receive header-based credentials, so the
+    // external viewer actions won't work for data that requires them.
+    requiresHeaderCredentials() {
+      if (typeof this.data.href !== 'string') {
+        return false;
+      }
+      return size(this.requestHeaders) > 0 && !this.isExternalUrl(this.data.getAbsoluteUrl());
+    },
     actions() {
+      if (this.requiresAuth || this.requiresHeaderCredentials) {
+        return [];
+      }
       return Object.entries(this.isAsset ? AssetActions : LinkActions)
         .map(([id, plugin]) => new plugin(this.data, this, id))
         .filter(plugin => plugin.show);
@@ -134,8 +148,12 @@ export default {
       else if (!this.isBrowserProtocol) {
         return false;
       }
-      // Otherwise, all images that a browser can read are supported + GeoJSON
-      else if (mapTypes.includes(this.data?.type)) {
+      // Otherwise, only what the MapLibre StacMapLayer can render gets the
+      // button: COGs, PMTiles, XYZ vector tiles, TileJSON, and GeoParquet.
+      // Browser images, SVG, GeoJSON, and Zarr have no renderer there, and a
+      // button that tears down the shown layers to draw nothing is worse
+      // than no button.
+      else if (isMapRenderableAsset(this.data)) {
         return true;
       }
       return false;
@@ -160,7 +178,7 @@ export default {
     downloadProps() {
       if (this.canDownload && !this.useAltDownloadMethod) {
         const props = {
-          href: this.href,
+          href: this.fetchableHref,
           target: '_blank',
         };
         if (!this.browserCanOpenFile) {
@@ -183,9 +201,14 @@ export default {
       return false;
     },
     protocol() {
-      if (typeof this.href === 'string') {
-        if (this.href) {
-          let match = this.href.match(/^(\w+):\/\//);
+      // The scheme that decides what the buttons can do is the one of the URL
+      // they would act on. For an `s3://` asset with an https alternate that
+      // is the alternate; for one without, it stays the asset's own href, so
+      // the button still names the source it cannot read from.
+      const url = this.fetchableHref || this.href;
+      if (typeof url === 'string') {
+        if (url) {
+          let match = url.match(/^(\w+):\/\//);
           if (match) {
             return match[1].toLowerCase();
           }
@@ -204,17 +227,47 @@ export default {
         return this.data.rel === 'preview' && this.data.canBrowserDisplayImage();
       }
     },
+    // The href as the catalog states it: what the page displays and what the
+    // copy button copies, whatever scheme it uses.
     href() {
       if (typeof this.data.href !== 'string') {
         return null;
       }
       return this.getRequestUrl(this.data.getAbsoluteUrl());
     },
+    // The href the browser can actually fetch: the asset's own when it is
+    // http(s), otherwise its https alternate (Portolan v0.3), otherwise null.
+    // Everything that downloads, opens or renders the asset uses this one.
+    fetchableHref() {
+      if (typeof this.data.href !== 'string') {
+        return null;
+      }
+      const url = fetchableAssetHref(this.data);
+      return url === null ? null : this.getRequestUrl(url);
+    },
+    // What the download is asked for. Normally the asset itself; for an asset
+    // whose own href the browser cannot fetch it is a clone carrying the
+    // resolved href, so the alternative download path (see altDownload) reads
+    // the https alternate rather than the `s3://` store. The store applies
+    // getRequestUrl itself, so the clone carries the raw resolved href.
+    downloadLink() {
+      const url = fetchableAssetHref(this.data);
+      if (url === null || url === this.data.href || url === this.data.getAbsoluteUrl?.()) {
+        return this.data;
+      }
+      const link = new Asset(this.data);
+      link.href = url;
+      return link;
+    },
     from() {
       return this.protocolName(this.protocol);
     },
     browserCanOpenFile() {
       if (this.useAltDownloadMethod)  {
+        return false;
+      }
+      // SVG files opened in the browser can run scripts, so they are downloaded instead
+      if (this.data.isType(svgMediaType)) {
         return false;
       }
       if (this.data.canBrowserDisplayImage()) {
@@ -266,11 +319,11 @@ export default {
   methods: {
     async altDownload() {
       if (!window.isSecureContext) {
-        window.location.href = this.href;
+        window.location.href = this.fetchableHref;
         return;
       }
 
-      await this.$store.dispatch('altDownload', this.data);
+      await this.$store.dispatch('altDownload', { link: this.downloadLink });
     },
     protocolName(protocol) {
       if (typeof protocol !== 'string') {
@@ -303,11 +356,11 @@ export default {
       return '';
     },
     show() {
-      // Clone asset so that we can change the href.
-      // The this.href may include query parameters for authentication due to getRequestUrl.
-      // Unless we make authentication data available to ol-stac in a different way, we have to add it here.
+      // Clone the asset to change the href. The MapLibre map adds no credentials,
+      // so fetchableHref carries the auth query parameters from getRequestUrl —
+      // and resolves an `s3://` asset to the alternate the map can read.
       const data = new Asset(this.data);
-      data.href = this.href;
+      data.href = this.fetchableHref;
       this.$emit('show', data);
     },
     handleAuthButton() {
