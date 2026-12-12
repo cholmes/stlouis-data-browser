@@ -65,6 +65,6 @@ export default {
     { label: "City of St. Louis", url: "https://www.stlouis-mo.gov/" },
     { label: "St. Louis Open Data", url: "https://www.stlouis-mo.gov/data/" },
     { label: "Catalog on Source Cooperative", url: "https://source.coop/tge-labs/st-louis-open-data-mirror" },
-    { label: "Source code on GitHub", url: "https://github.com/cholmes/stlouis-data-browser" }
+    { label: "Source code on GitHub", url: "https://github.com/taylor-geospatial/stlouis-data-browser" }
   ]
 };

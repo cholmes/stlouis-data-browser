@@ -146,7 +146,7 @@ else {
 const footer = await page.evaluate(() =>
   [...document.querySelectorAll('footer a')].map(a => ({ text: a.innerText.trim(), href: a.href }))
 );
-const repoLink = footer.find(l => l.href === 'https://github.com/cholmes/stlouis-data-browser');
+const repoLink = footer.find(l => l.href === 'https://github.com/taylor-geospatial/stlouis-data-browser');
 check('footer links to this site\'s source', !!repoLink, repoLink ? repoLink.text : footer.map(l => l.text).join(' | '));
 check('footer links to the catalog', footer.some(l => l.href.includes('source.coop/tge-labs/st-louis-open-data-mirror')),
   footer.map(l => l.text).join(' | '));
