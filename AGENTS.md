@@ -4,7 +4,7 @@ A St. Louis-branded fork of [portolan-browser](https://github.com/portolan-sdi/p
 which is itself a fork of [STAC Browser](https://github.com/radiantearth/stac-browser). It serves
 one catalog: the St. Louis open-data mirror at
 `data.source.coop/tge-labs/st-louis-open-data-mirror`, built with
-[portolan-catalog-stlouis](https://github.com/cholmes/portolan-catalog-stlouis).
+[portolan-catalog-stlouis](https://github.com/taylor-geospatial/portolan-catalog-stlouis).
 
 This repo is personal, not part of the Portolan org. The portolan-ops norms — the PR body contract,
 VOICE.md, the issue templates — do not apply here. What follows does.

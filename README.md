@@ -2,13 +2,13 @@
 
 A browser for the City of St. Louis's published open data, in the city's own colours.
 
-**<https://cholmes.github.io/stlouis-data-browser/>**
+**<https://research.taylorgeospatial.org/stlouis-data-browser/>**
 
 The City of St. Louis publishes open data at
 [stlouis-mo.gov/data](https://www.stlouis-mo.gov/data/). The
 [St. Louis open-data mirror](https://source.coop/tge-labs/st-louis-open-data-mirror) republishes the
 geospatial datasets as cloud-native formats (GeoParquet, PMTiles) with STAC metadata, built with
-[portolan-catalog-stlouis](https://github.com/cholmes/portolan-catalog-stlouis). This is the front
+[portolan-catalog-stlouis](https://github.com/taylor-geospatial/portolan-catalog-stlouis). This is the front
 door to that catalog: browse the collections, preview the data on a map, and read every field's
 description without downloading anything.
 
